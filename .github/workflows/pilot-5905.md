@@ -17,7 +17,7 @@ engine:
   model: openai/build-hard
   model-provider: openai
   env:
-    OPENAI_BASE_URL: http://host.docker.internal:18787/v1
+    OPENAI_BASE_URL: http://host.docker.internal:18788/v1
     OPENAI_API_KEY: ${{ secrets.PILOT_9ROUTER_KEY }}
 network:
   allowed:

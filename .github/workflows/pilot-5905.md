@@ -36,7 +36,7 @@ checkout:
 ---
 # Fix 9router issue 5905
 
-Read https://github.com/decolua/9router/issues/5905 and implement its reported problems in the upstream checkout. Inspect existing implementation and tests. Add focused regression tests and run them. Write a git diff patch and verification.txt into pilot-output/ and upload that directory using upload_artifact. Include focused tests. Do not create a pull request.
+Implement issue decolua/9router#5905 in the upstream checkout. The reporter describes Codex image generation problems: image arrays are silently dropped, usage is omitted from JSON, SSE and binary responses, quota reset metadata is missing, error codes are not machine-readable, requests lack a total deadline, unsupported models retry across accounts, and quota sharing needs documentation. Inspect the existing implementation and open PRs before choosing a coherent patch. Preserve upstream behavior and cover actual changes with focused regression tests. If a concern is already implemented or claimed by another PR, record that evidence and do not duplicate it. Inspect existing implementation and tests. Add focused regression tests and run them. Write a git diff patch and verification.txt into pilot-output/ and upload that directory using upload_artifact. Include focused tests. Do not create a pull request.
 
 ## Required skills and evidence
 

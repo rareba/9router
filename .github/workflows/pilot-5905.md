@@ -30,13 +30,14 @@ safe-outputs:
     max-uploads: 1
     allowed-paths: ["pilot-output/**"]
 checkout:
-  - repository: decolua/9router
+  - repository: rareba/9router
+    ref: codex/5905-aocr-repair
     path: upstream
     fetch-depth: 1
 ---
 # Fix 9router issue 5905
 
-Implement issue decolua/9router#5905 in the upstream checkout. The reporter describes Codex image generation problems: image arrays are silently dropped, usage is omitted from JSON, SSE and binary responses, quota reset metadata is missing, error codes are not machine-readable, requests lack a total deadline, unsupported models retry across accounts, and quota sharing needs documentation. Inspect the existing implementation and open PRs before choosing a coherent patch. Preserve upstream behavior and cover actual changes with focused regression tests. If a concern is already implemented or claimed by another PR, record that evidence and do not duplicate it. Inspect existing implementation and tests. Add focused regression tests and run them. Write a git diff patch and verification.txt into pilot-output/ and upload that directory using upload_artifact. Include focused tests. Do not create a pull request.
+Repair the existing draft branch for issue decolua/9router#5905 in the upstream checkout. The reporter describes Codex image generation problems: image arrays are silently dropped, usage is omitted from JSON, SSE and binary responses, quota reset metadata is missing, error codes are not machine-readable, requests lack a total deadline, unsupported models retry across accounts, and quota sharing needs documentation. Inspect the existing implementation and open PRs before choosing a coherent patch. Preserve upstream behavior and cover actual changes with focused regression tests. If a concern is already implemented or claimed by another PR, record that evidence and do not duplicate it. Inspect existing implementation and tests. Add focused regression tests and run them. Write a git diff patch and verification.txt into pilot-output/ and upload that directory using upload_artifact. Include focused tests. Do not create a pull request.
 
 ## Required skills and evidence
 
@@ -45,3 +46,30 @@ Before submitting the patch, read and apply prove-it-works and test-behavior.
 Run the relevant focused tests and exercise the changed behavior. Record exact commands,
 results, and any unverified acceptance criteria in a verification.txt artifact alongside
 the patch. Do not report success when a required check failed or could not run.
+
+## Independent review feedback
+
+AOCR gave a partial review. Investigate every finding against the code. Fix valid findings and add behavior tests. Explain any dismissed finding with evidence in verification.txt. Review the full diff against base 5ae63d22847e07042e235b40e1d926b65e509013. The existing upstream PR #5782 covers account quota reset handling. Avoid duplicating that work. Port the new .mjs tests into the standard Vitest suite. Produce the complete diff against that base, including all new files.
+
+1. open-sse/handlers/imageProviders/codex.js (low): Use strict checks at this input boundary. Nullish defaults preserve the current behavior without `==` or `!=`.
+2. open-sse/handlers/imageProviders/codex.js (low): Flatten the nested status ternary so cancellation, deadline, and upstream failure each have one explicit branch.
+3. open-sse/services/tokenRefresh.js (low): The caller returns on abort, but a pending backoff timer keeps the retry task alive until the delay expires. Abort the sleep, not the active refresh: an in-flight rotation must still return its credentials for persistence.
+4. tests/unit/codex-image-api.mjs (low): This aborts the request signal, not the downstream SSE body. Add a `response.body.cancel()` case without aborting the request; verify the upstream reader is cancelled, no usage or success is recorded before an image, and no retry starts.
+5. open-sse/handlers/imageProviders/_base.js (low): `run()` executes before `Promise.race` attaches rejection handlers. If a synchronous callback aborts the signal and then throws, `aborted` is left rejected and unhandled. Invoke `run` in a promise so both outcomes are observed.
+6. open-sse/handlers/imageProviders/codex.js (low): Only downstream body cancellation is checked before sending `done`. If the request deadline fires after the race settles but before this continuation runs, the stream still emits success. Check the combined signal inside the `try` before sending.
+7. open-sse/handlers/imageGenerationCore.js (low): Every Codex 429 now uses the executor parser. For ordinary 429s without a quota reset, it falls through to the base parser, which returns raw JSON instead of `error.message`. Keep the normalized message unless the executor recognized a quota reset.
+8. open-sse/utils/error.js (low): The last-wins spread also lets `details.message` replace the formatted error, although only machine fields should pass through. Whitelist `code`, `type`, `param`, and `resets_at` at this merge point.
+9. open-sse/handlers/imageProviders/codex.js (medium): A complete image can still time out. After `response.completed`, the parser waits for transport EOF; if the upstream keeps the connection open, the deadline discards the image and sends `gateway_timeout`. Stop reading on the terminal event, cancel the remaining body, and test a completed frame without EOF.
+10. open-sse/handlers/imageProviders/codex.js (medium): Array length cannot distinguish replayed images from distinct outputs. Two `output_item.done` frames for the same item followed by a completed snapshot containing that item return it twice. Track image items by `item.id` or `output_index`; reconcile the final snapshot by the same identity. Keep identical bytes from distinct items.
+11. open-sse/handlers/imageProviders/codex.js (medium): The message heuristic overwrites explicit provider codes. If a quota or auth error includes the unsupported-model phrase, it becomes `model_not_supported` and skips Codex account fallback and cooldown. Use the phrase only when no structured code is available.
+12. tests/unit/codex-image-api.mjs (medium): The standard Vitest run only discovers `**/*.test.js`. This `.mjs` suite is silently skipped; its manual command also needs experimental Node mocking APIs. Port it to `*.test.js` with existing Vitest mocks so the default test command runs it.
+13. tests/unit/codex-image-api.mjs (medium): Binary coverage only uses inline bytes. The fetch fixture also throws on a URL download because GET has no `init.body`. Allow bodyless GETs, then test that the deadline reaches and cancels a stalled URL-backed image download.
+14. tests/unit/codex-image-api.mjs (medium): The successful combo stream does not cover an SSE-only failure. A first member returning HTTP 200 with `response.failed` now commits the combo before the failure is seen; the second model is never tried. Add a regression case for a streamed model rejection before image output.
+15. tests/unit/codex-image-api.mjs (medium): No case covers cancellation during reactive OAuth refresh. Hold a shared refresh after two 401s, abort one request, then release rotated credentials. Verify the cancelled request returns promptly without retrying, the other succeeds, and the rotated token is persisted.
+16. open-sse/services/combo.js (medium): Bare model aliases can resolve to Codex in `generate`, but `parseModel` returns no provider for them here. Their cooldown ignores cancellation; a 5-second wait can outlive the deadline. Use the resolved provider or the member’s signal.
+17. open-sse/services/combo.js (medium): Responses SSE returns HTTP 200 before an image exists. If the first member emits an `error` event before usable output, this commits the combo and never tries a healthy second member. Gate commitment on a usable image event; preserve the buffered frames on success.
+18. open-sse/services/combo.js (medium): An exhausted combo returns whichever member ran first, even if that member advertises a longer `Retry-After` than another member. Select the retryable response with the earliest advertised retry time; test unequal cooldowns.
+19. src/sse/handlers/imageGeneration.js (medium): The timer starts before routing, but the combo lookup and model-alias lookup are outside the abort race. If either lookup stalls, the handler can remain pending after the deadline. Bound routing waits too, or start the Codex deadline after routing if those waits are out of scope.
+20. src/sse/handlers/imageGeneration.js (medium): A slow non-Codex member can consume the Codex budget before Codex starts. Conversely, a Codex timeout aborts the whole combo, skipping later non-Codex members. Start the shared timer at the first Codex attempt; distinguish Codex budget exhaustion from a client disconnect.
+21. src/sse/handlers/imageGeneration.js (medium): This combines the last failed account’s `resets_at` with the pool’s earliest `Retry-After`. With 30s and 90s resets, clients see a 30s header and a 90s body reset. Later requests also lose the quota fields because `lastFailure` is request-local. Build both fields from the same persisted pool decision.
+22. src/sse/handlers/imageGeneration.js (medium): `ERROR_TYPES` labels every 404 `model_not_found`. A generic 404 from one account now stops account failover without evidence of an unsupported model. Use the adapter’s upstream classification, not the public status default.

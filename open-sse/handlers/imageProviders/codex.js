@@ -1,9 +1,11 @@
 // Codex OAuth image generation: native Images API for GPT Image, Responses SSE for edits.
 import { randomUUID } from "node:crypto";
-import { nowSec } from "./_base.js";
+import { nowSec, withImageSignal } from "./_base.js";
 import { PROVIDERS } from "../../config/providers.js";
 import { PROVIDER_MEDIA } from "../../providers/index.js";
 import { CODEX_CLI_VERSION } from "../../config/appConstants.js";
+import { HTTP_STATUS } from "../../config/runtimeConfig.js";
+import { buildErrorBody, upstreamErrorDetails } from "../../utils/error.js";
 
 const CODEX_RESPONSES_URL = PROVIDERS["codex"].baseUrl;
 // Codex OAuth image generation uses the native Images endpoint. The Responses
@@ -68,8 +70,8 @@ function resolveCodexImageModels(model) {
   return { responsesModel: stripImageSuffix(model), toolModel: null };
 }
 
-function hasImageRefs(body) {
-  return Boolean(body?.image || (Array.isArray(body?.images) && body.images.length > 0));
+function hasImageRefs({ image, images }) {
+  return Boolean((Array.isArray(image) ? image.length : image) || images?.length);
 }
 
 function hasNativeOutputControls(model, body) {
@@ -85,28 +87,22 @@ function hasNativeOutputControls(model, body) {
     && body.output_compression == null;
 }
 
-function shouldUseNativeGeneration(model, body = {}) {
-  return !hasImageRefs(body) && hasNativeOutputControls(model, body);
-}
-
-function shouldUseNativeEdit(model, body = {}) {
-  return hasImageRefs(body) && hasNativeOutputControls(model, body);
-}
-
-function collectImageRefs(body) {
-  const refs = [];
-  if (Array.isArray(body.images)) body.images.forEach((i) => { const u = toDataUrl(i); if (u) refs.push(u); });
-  const single = toDataUrl(body.image);
-  if (single) refs.push(single);
-  return refs;
+function collectImageRefs({ image, images }) {
+  if (images != null && !Array.isArray(images)) throw new Error("images must be an array");
+  const single = image == null || image === "" ? [] : [].concat(image);
+  return [...(images || []), ...single].map((ref) => {
+    const url = typeof ref === "string" ? ref : ref?.image_url;
+    if (typeof url !== "string" || !url.trim()) throw new Error("Each image reference must be a string or an object with an image_url string");
+    return toDataUrl(url.trim());
+  });
 }
 
 // Same shape as Codex CLI's ImageEditRequest (codex-rs/codex-api/src/images.rs).
-function buildNativeEditBody(model, body) {
+function buildNativeEditBody(model, body, refs) {
   return {
     model,
     prompt: body.prompt,
-    images: collectImageRefs(body).map((image_url) => ({ image_url })),
+    images: refs.map((image_url) => ({ image_url })),
     n: 1,
     size: "auto",
     quality: body.quality || "auto",
@@ -127,7 +123,6 @@ function buildNativeGenerationBody(model, body) {
 }
 
 function toDataUrl(input) {
-  if (!input || typeof input !== "string") return null;
   if (/^data:image\//i.test(input) || /^https?:\/\//i.test(input)) return input;
   return `data:image/png;base64,${input}`;
 }
@@ -141,6 +136,13 @@ function buildContent(prompt, refs, detail = CODEX_REF_DETAIL) {
   });
   content.push({ type: "input_text", text: prompt });
   return content;
+}
+
+function codexErrorDetails(error, message) {
+  const details = upstreamErrorDetails(error);
+  if (details.type === "usage_limit_reached") details.code ||= details.type;
+  if (CODEX_MODEL_UNSUPPORTED_RE.test(message) && details.code !== "model_not_found") details.code = "model_not_supported";
+  return details;
 }
 
 function extractStreamError(data) {
@@ -164,7 +166,7 @@ function normalizeResponsesUsage(raw) {
   const usage = {
     prompt_tokens: input,
     completion_tokens: output,
-    total_tokens: Number.isSafeInteger(raw.total_tokens) ? raw.total_tokens : input + output,
+    total_tokens: Number.isSafeInteger(raw.total_tokens) && raw.total_tokens >= 0 ? raw.total_tokens : input + output,
   };
   const cached = raw.input_tokens_details?.cached_tokens ?? raw.prompt_tokens_details?.cached_tokens;
   const reasoning = raw.output_tokens_details?.reasoning_tokens ?? raw.completion_tokens_details?.reasoning_tokens;
@@ -183,12 +185,13 @@ function nativeImageSseResponse(result) {
   });
 }
 
-// Parse Codex SSE stream → final base64 image. Optional callbacks for client streaming.
-async function parseStream(response, log, callbacks = {}) {
+async function parseStream(response, log, callbacks = {}, signal) {
   const reader = response.body.getReader();
+  const cancel = () => { void reader.cancel(signal?.reason).catch(() => {}); };
+  signal?.addEventListener("abort", cancel, { once: true });
   const decoder = new TextDecoder();
   let buffer = "";
-  let imageB64 = null;
+  let images = [];
   let upstreamError = null;
   let assistantText = "";
   let lastEvent = null;
@@ -197,8 +200,10 @@ async function parseStream(response, log, callbacks = {}) {
   let usage = null;
 
   try {
+    signal?.throwIfAborted();
     while (true) {
       const { done, value } = await reader.read();
+      signal?.throwIfAborted();
       if (done) break;
       bytesReceived += value?.byteLength || 0;
       buffer += decoder.decode(value, { stream: true });
@@ -230,12 +235,9 @@ async function parseStream(response, log, callbacks = {}) {
         if ((eventName === "error" || eventName === "response.failed") && dataStr) {
           let data;
           try { data = JSON.parse(dataStr); } catch {}
-          const error = data?.error || data?.response?.error || data;
-          const err = new Error(error?.message || `Codex upstream failed (${eventName})`);
-          for (const key of ["code", "type", "param"]) {
-            if (typeof error?.[key] === "string") err[key] = error[key];
-          }
-          throw err;
+          const error = data?.error || data?.response?.error || data?.response?.status_details?.error || data;
+          const message = extractStreamError(data) || `Codex upstream failed (${eventName})`;
+          throw Object.assign(new Error(message), codexErrorDetails(error, message));
         }
 
         if (eventName === "response.image_generation_call.partial_image" && dataStr) {
@@ -258,7 +260,7 @@ async function parseStream(response, log, callbacks = {}) {
             const data = JSON.parse(dataStr);
             const item = data?.item;
             if (item?.type === "image_generation_call") {
-              if (item.result) imageB64 = item.result;
+              if (item.result) images.push({ b64_json: item.result });
               else upstreamError = extractStreamError(item) || upstreamError;
             } else if (item?.type === "message") {
               assistantText = item.content
@@ -273,27 +275,32 @@ async function parseStream(response, log, callbacks = {}) {
           try {
             const data = JSON.parse(dataStr);
             usage = normalizeResponsesUsage(data?.response?.usage ?? data?.usage) || usage;
-            for (const item of data?.response?.output || data?.output || []) {
-              if (item?.type === "image_generation_call" && item.result) imageB64 = item.result;
-            }
+            const output = data?.response?.output || data?.output || [];
+            const finalImages = output.filter((item) => item?.type === "image_generation_call" && item.result)
+              .map((item) => ({ b64_json: item.result }));
+            // Completed output repeats the earlier done items; do not append it.
+            if (finalImages.length >= images.length) images = finalImages;
           } catch {}
         }
       }
     }
   } catch (error) {
-    try { await reader.cancel(); } catch {}
+    cancel();
     throw error;
   } finally {
+    signal?.removeEventListener("abort", cancel);
     reader.releaseLock();
   }
-  if (!imageB64 && !upstreamError && assistantText) {
-    upstreamError = `Codex returned text instead of an image: "${assistantText.trim().slice(0, 300)}"`;
-  }
-  return { imageB64, usage, error: upstreamError };
+  if (!images.length) throw new Error(upstreamError || (assistantText
+    ? `Codex returned text instead of an image: "${assistantText.trim().slice(0, 300)}"`
+    : "Codex completed without an image. No upstream image result was provided."));
+  return { created: nowSec(), data: images, ...(usage && { usage }) };
 }
 
 // SSE Response that pipes codex progress + partial + done events to client
-function buildSseResponse(providerResponse, log, onSuccess, onUsage) {
+function buildSseResponse(providerResponse, { log, onRequestSuccess, onUsage, signal: requestSignal }) {
+  const client = new AbortController();
+  const signal = requestSignal ? AbortSignal.any([requestSignal, client.signal]) : client.signal;
   const stream = new ReadableStream({
     async start(controller) {
       const enc = new TextEncoder();
@@ -301,28 +308,28 @@ function buildSseResponse(providerResponse, log, onSuccess, onUsage) {
         controller.enqueue(enc.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
       };
       try {
-        const { imageB64: b64, usage, error: upstreamError } = await parseStream(providerResponse, log, {
-          onProgress: (info) => send("progress", info),
-          onPartialImage: (info) => send("partial_image", info),
+        const result = await withImageSignal(signal, async () => {
+          const result = await parseStream(providerResponse, log, {
+            onProgress: (info) => send("progress", info),
+            onPartialImage: (info) => send("partial_image", info),
+          }, signal);
+          if (result.usage && onUsage) await onUsage(result.usage);
+          signal.throwIfAborted();
+          if (onRequestSuccess) await onRequestSuccess();
+          return result;
         });
-        if (!b64) {
-          send("error", { message: upstreamError || "Codex completed without an image. No upstream image result was provided." });
-        } else {
-          if (usage && onUsage) await onUsage(usage);
-          if (onSuccess) await onSuccess();
-          send("done", { created: nowSec(), data: [{ b64_json: b64 }] });
-        }
+        if (!client.signal.aborted) send("done", result);
       } catch (err) {
-        send("error", {
-          message: err?.message || "Stream failed",
-          ...(err?.code ? { code: err.code } : {}),
-          ...(err?.type ? { type: err.type } : {}),
-          ...(err?.param ? { param: err.param } : {}),
-        });
+        if (!client.signal.aborted) {
+          const cancelled = signal.aborted && signal.reason?.name !== "TimeoutError";
+          const status = cancelled ? HTTP_STATUS.REQUEST_TIMEOUT : signal.aborted ? HTTP_STATUS.GATEWAY_TIMEOUT : HTTP_STATUS.BAD_GATEWAY;
+          send("error", buildErrorBody(status, err?.message, cancelled ? { code: "request_cancelled" } : upstreamErrorDetails(err)).error);
+        }
       } finally {
-        controller.close();
+        if (!client.signal.aborted) controller.close();
       }
     },
+    cancel(reason) { client.abort(reason); },
   });
   return new Response(stream, {
     headers: {
@@ -341,10 +348,9 @@ export default {
   // (upstream returns 400 "Tool choice 'image_generation' must be specified with 'tools' parameter").
   // Unknown plan is allowed so accounts without plan claims keep working.
   canUseCredentials: (creds) => resolveChatgptPlanType(creds) !== "free",
-  buildUrl: (model, creds, body) => {
-    if (shouldUseNativeGeneration(model, body)) return CODEX_IMAGES_GENERATIONS_URL;
-    if (shouldUseNativeEdit(model, body)) return CODEX_IMAGES_EDITS_URL;
-    return CODEX_RESPONSES_URL;
+  buildUrl: (model, creds, body = {}) => {
+    if (!hasNativeOutputControls(model, body)) return CODEX_RESPONSES_URL;
+    return hasImageRefs(body) ? CODEX_IMAGES_EDITS_URL : CODEX_IMAGES_GENERATIONS_URL;
   },
   buildHeaders: (creds, requestBody) => {
     const accountId = creds?.providerSpecificData?.chatgptAccountId || decodeAccountId(creds?.idToken);
@@ -363,10 +369,10 @@ export default {
     };
   },
   buildBody: (model, body) => {
-    if (shouldUseNativeGeneration(model, body)) return buildNativeGenerationBody(model, body);
-    if (shouldUseNativeEdit(model, body)) return buildNativeEditBody(model, body);
-
     const refs = collectImageRefs(body);
+    if (hasNativeOutputControls(model, body)) {
+      return refs.length ? buildNativeEditBody(model, body, refs) : buildNativeGenerationBody(model, body);
+    }
     const detail = body.image_detail || CODEX_REF_DETAIL;
     const { responsesModel, toolModel } = resolveCodexImageModels(model);
     const imgTool = { type: "image_generation", output_format: (body.output_format || "png").toLowerCase() };
@@ -398,8 +404,9 @@ export default {
     if (status !== 400 || !isHostedToolRequest || !CODEX_MODEL_UNSUPPORTED_RE.test(errorText)) return null;
     return { ...requestBody, model: CODEX_IMAGES_FALLBACK_MAIN_MODEL };
   },
-  // Custom: codex parses SSE → either pipe to client or collect b64
-  async parseResponse(response, { log, streamToClient, onRequestSuccess, onUsage, requestBody }) {
+  errorDetails: codexErrorDetails,
+  async parseResponse(response, options) {
+    const { log, streamToClient, onRequestSuccess, onUsage, requestBody, signal } = options;
     if (requestBody?.prompt && !requestBody?.input) {
       let payload;
       try {
@@ -409,33 +416,25 @@ export default {
       }
       const data = Array.isArray(payload?.data) ? payload.data : [];
       if (!data.some((item) => item?.b64_json || item?.url)) {
-        const error = payload?.error || {};
-        const err = new Error(error.message || "Codex Images API returned no image.");
-        for (const key of ["code", "type", "param"]) {
-          if (typeof error[key] === "string") err[key] = error[key];
-        }
-        throw err;
+        const error = payload?.error;
+        const message = error?.message || "Codex Images API returned no image.";
+        throw Object.assign(new Error(message), codexErrorDetails(error, message));
       }
-      const result = { created: payload.created || nowSec(), data };
       const usage = normalizeResponsesUsage(payload.usage);
+      const result = { created: payload.created || nowSec(), data, ...(usage && { usage }) };
+      if (usage && onUsage) await onUsage(usage);
+      signal?.throwIfAborted();
       if (streamToClient) {
-        if (usage && onUsage) await onUsage(usage);
         if (onRequestSuccess) await onRequestSuccess();
         return { sseResponse: nativeImageSseResponse(result) };
       }
-      if (usage && onUsage) await onUsage(usage);
       return result;
     }
 
-    if (streamToClient) {
-      return { sseResponse: buildSseResponse(response, log, onRequestSuccess, onUsage) };
-    }
-    const { imageB64: b64, usage, error: upstreamError } = await parseStream(response, log);
-    if (!b64) {
-      throw new Error(upstreamError || "Codex completed without an image. No upstream image result was provided.");
-    }
-    if (usage && onUsage) await onUsage(usage);
-    return { created: nowSec(), data: [{ b64_json: b64 }] };
+    if (streamToClient) return { sseResponse: buildSseResponse(response, options) };
+    const result = await parseStream(response, log, {}, signal);
+    if (result.usage && onUsage) await onUsage(result.usage);
+    return result;
   },
   normalize: (responseBody) => responseBody,
 };

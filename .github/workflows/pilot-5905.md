@@ -10,8 +10,8 @@ timeout-minutes: 45
 skills:
   - .github/skills/ultracave
   - .github/skills/ponytail
-  - .github/skills/prove-it-works
-  - .github/skills/test-behavior
+  - .github/skills/principle-prove-it-works
+  - .github/skills/principle-test-behavior-not-implementation
 engine:
   id: pi
   model: openai/build-medium

@@ -14,7 +14,7 @@ skills:
   - .github/skills/principle-test-behavior-not-implementation
 engine:
   id: pi
-  model: openai/build-medium
+  model: openai/build-hard
   model-provider: openai
   env:
     OPENAI_BASE_URL: http://host.docker.internal:18787/v1

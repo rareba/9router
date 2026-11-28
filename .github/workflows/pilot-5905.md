@@ -32,19 +32,17 @@ safe-outputs:
     allowed-paths: ["pilot-output/**"]
 checkout:
   - repository: rareba/9router
-    ref: codex/5905-batch2-review
+    ref: codex/5905-batch3-review
     path: upstream
     fetch-depth: 0
 ---
 
-# Repair issue 5905 and verify image transport
+# Complete issue 5905 review findings
 
-Work in `upstream` on the existing decolua/9router#5905 candidate. Preserve its full scope and existing changes. Do not create a pull request.
+Work in `upstream` on decolua/9router#5905. Preserve its full scope and existing changes. Do not create a pull request. Read and apply `ultracave` and `ponytail` in ultra mode, plus `principle-prove-it-works` and `principle-test-behavior-not-implementation`.
 
-Read and apply `ultracave` and `ponytail` in ultra mode, plus `principle-prove-it-works` and `principle-test-behavior-not-implementation`. Verify observable behavior. If `rg` is absent, use `git grep` or `grep`.
+The prior Pi run addressed multiple findings and repaired image-fetch fixtures. Independent testing passed all 132 tests in the five Codex image and transport suites. An independent comparison of the 12 token refresh, combo and SQLite test failures found the same 12 failures on the unchanged base. Some token refresh tests make real network calls because the mock does not intercept the transport: DO NOT run these tests without first blocking network or providing a verified local-only transport fixture. Do not weaken tests or security to hide failures.
 
-First investigate and resolve the image-fetch regression: on the prior candidate, an independent run of `unit/codex-image-fetch.test.js` produced three 5-second timeouts; the same four tests pass on base 5ae63d22847e07042e235b40e1d926b65e509013. Previous Pi notes say fixtures stub global fetch while the hardened transport uses native transport. Determine whether behavior or fixture seams are wrong. Preserve real DNS pinning, redirect validation, TLS identity, proxy safety, byte limits and intended failure handling. Use deterministic local fixtures, assert real behavior, and do not simply skip, delete or weaken tests. Run the whole image-fetch suite and the unfiltered image-fetch-hardening suite, alongside previously passing focused suites.
+Investigate findings 12, 15, 16, 17, 18, and 19 in `.github/pilot-5905-findings.json` against the current candidate, especially distinct provider reset versus capped local expiry, overlapping locks, eligibility, selection and cross-model error isolation. Fix each valid defect with behavior tests; explain any dismissals with precise code and test evidence. Verify cancellation through browser executors as well as regular providers (finding 6). Other previous dispositions, full scope and exact-head independent AOCR remain unverified. Do not claim completion or open a PR. Avoid duplicating upstream PR #5782's reset-to-lock work, while retaining the issue's required behavior.
 
-Then examine the remaining AOCR findings in `.github/pilot-5905-findings.json`: 1, 2, 4, 6, 10, 11, 12, 15, 16, 17, 18, 19, 20 and 25. Address valid findings with behavior tests; explain any dismissal with specific evidence. Findings 3, 5, 7, 8, 9, 13, 14, 21, 22, 23, 24 and 26 still require independent exact-head review. Do not claim full issue completion or AOCR clearance. Upstream PR #5782 covers quota reset to account locking; avoid duplicating that claimed work while preserving issue scope.
-
-Install dependencies as needed. Preserve HTTP_PROXY, HTTPS_PROXY, and NO_PROXY for network use; keep TLS verification enabled. Use isolated DATA_DIR for tests. Record commands, results, applied skills, dispositions and unresolved findings in `pilot-output/verification.txt`. Produce the full candidate diff against base `5ae63d22847e07042e235b40e1d926b65e509013`, including new files, and upload `pilot-output/` using `upload_artifact`.
+Use isolated DATA_DIR and deterministic local-only tests; no real provider network calls or provider credentials. Keep TLS verification and proxy/network security. Record commands, results, skill usage, each finding disposition and unresolved work in `pilot-output/verification.txt`. Produce the full diff against base `5ae63d22847e07042e235b40e1d926b65e509013`, including new files, and upload `pilot-output/` using `upload_artifact`.

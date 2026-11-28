@@ -35,6 +35,28 @@ checkout:
     ref: codex/5905-batch3-review
     path: upstream
     fetch-depth: 0
+post-steps:
+  - name: Recover candidate patch
+    if: always()
+    shell: bash
+    run: |
+      set -euo pipefail
+      mkdir -p pilot-recovery
+      index_file=$(mktemp)
+      trap 'rm -f "$index_file"' EXIT
+      export GIT_INDEX_FILE="$index_file"
+      git -C upstream read-tree HEAD
+      git -C upstream add -u
+      git -C upstream ls-files --others --exclude-standard -z -- open-sse src tests ':(exclude)**/node_modules' ':(exclude)**/node_modules/**' | xargs -0 -r git -C upstream add --
+      git -C upstream diff --cached --binary 5ae63d22847e07042e235b40e1d926b65e509013 > pilot-recovery/candidate.patch
+  - name: Upload candidate recovery
+    if: always()
+    uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+    with:
+      name: candidate-recovery
+      path: pilot-recovery/candidate.patch
+      if-no-files-found: error
+      retention-days: 3
 ---
 
 # Repair image cancellation for issue 5905

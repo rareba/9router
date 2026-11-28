@@ -13,6 +13,7 @@ import { generateChatGptWebImageHttp, cookieHeader } from "./chatgpt-web/imageGe
 import { runChatGptWebHttpTurn } from "./chatgpt-web/chatHttp.js";
 import { buildToolModeResponse } from "./chatgptWebTools.js";
 import { isMissingBrowserExecutable } from "./browserExecutableCheck.js";
+import { runWithBrowserAbort } from "../utils/browserAbort.js";
 
 export { isMissingBrowserExecutable } from "./browserExecutableCheck.js";
 
@@ -198,6 +199,7 @@ export class ChatGptWebExecutor extends BaseExecutor {
   }
 
   async #generateOneImage({ prompt, size, storageState, userAgent, signal, log, credentials }) {
+    signal?.throwIfAborted();
     try {
       const accessToken = await fetchAccessToken({ storageState, userAgent, signal });
       return await generateChatGptWebImageHttp({
@@ -211,6 +213,7 @@ export class ChatGptWebExecutor extends BaseExecutor {
         log,
       });
     } catch (error) {
+      signal?.throwIfAborted();
       // Turnstile enforcement is the only case the browser path still wins;
       // everything else should surface its real error.
       if (error?.code !== "TURNSTILE_REQUIRED" && !/Turnstile/i.test(error?.message || "")) throw error;
@@ -231,13 +234,11 @@ export class ChatGptWebExecutor extends BaseExecutor {
       locale: typeof providerData?.locale === "string" ? providerData.locale : undefined,
       timezone: typeof providerData?.timezone === "string" ? providerData.timezone : undefined,
       chromeExecutablePath: resolveChatGptWebChromeExecutable(providerData?.chromeExecutablePath),
-    });
-    try {
+    }, { signal, privatePage: true });
+    return runWithBrowserAbort(signal, session.page, async () => {
       await session.start();
-      return await generateChatGptWebImage(session.page, { prompt, sizeHint: size, signal, log });
-    } finally {
-      await session.page.close().catch(() => {});
-    }
+      return generateChatGptWebImage(session.page, { prompt, sizeHint: size, signal, log });
+    });
   }
 }
 

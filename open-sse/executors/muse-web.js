@@ -12,6 +12,9 @@
 // rotated jar is re-seeded into the pooled browser context each time.
 
 import { createHash } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
+import { openBrowserResource, runWithBrowserAbort } from "../utils/browserAbort.js";
+import { withImageSignal } from "../utils/withImageSignal.js";
 import { normalizeCookieHeaderInput } from "../utils/webCookieAuth.js";
 import { BaseExecutor } from "./base.js";
 import { SSE_DONE, SSE_HEADERS_NO_BUFFER } from "../utils/sseConstants.js";
@@ -59,8 +62,6 @@ const MEDIA_POLL_MS = 600;
 const IMAGE_TIMEOUT_MS = 240000;
 const VIDEO_TIMEOUT_MS = 600000;
 const MAX_CHAT_IMAGES = 8;
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -121,16 +122,17 @@ function statusForError(error) {
   return 500;
 }
 
-async function waitForThreadReady(page) {
+async function waitForThreadReady(page, signal) {
   const deadline = Date.now() + PAGE_READY_TIMEOUT_MS;
   let state = {};
   while (Date.now() < deadline) {
-    await sleep(250);
+    await sleep(250, undefined, { signal });
     // A busy page can leave evaluate unanswered while it loads; poll again.
     try {
       state = (await page.evaluate(dom.PAGE_STATE)) || {};
       if (state.ready) return state;
     } catch {
+      signal?.throwIfAborted();
       /* page navigating — poll again */
     }
   }
@@ -164,27 +166,31 @@ async function denyApprovals(page) {
   await page.evaluate(dom.DENY_APPROVALS);
 }
 
-async function sendPrompt(page, prompt) {
+async function sendPrompt(page, prompt, signal) {
+  signal?.throwIfAborted();
   const res = await page.evaluate(dom.fillInputScript(prompt));
   if (!res?.ok) throw new MuseWebUpstreamError(`cannot fill muse.ai chat input: ${res?.err}`);
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
+    signal?.throwIfAborted();
     if ((await page.evaluate(dom.CLICK_SEND)) === "clicked") return;
-    await sleep(100);
+    await sleep(100, undefined, { signal });
   }
+  signal?.throwIfAborted();
   await page.keyboard.press("Enter");
-  await sleep(500);
+  await sleep(500, undefined, { signal });
   if (!(await page.evaluate(dom.INPUT_EMPTY))) {
     throw new MuseWebUpstreamError("send button not found and Enter did not submit");
   }
 }
 
-async function resolveImageRef(ref) {
+async function resolveImageRef(ref, signal) {
   const dataUri = String(ref).match(/^data:(image\/[^;]+);base64,(.+)$/);
   if (dataUri) return { b64: dataUri[2], mime: dataUri[1] };
   if (/^https?:/i.test(ref)) {
     // Some hosts (CDNs, wikimedia) reject the default undici UA with 4xx.
     const r = await fetch(ref, {
+      signal,
       headers: {
         "User-Agent":
           "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
@@ -200,12 +206,14 @@ async function resolveImageRef(ref) {
   return null;
 }
 
-async function attachImages(page, images) {
+async function attachImages(page, images, signal) {
   if (!images?.length) return 0;
   let attached = 0;
   let failed = 0;
   for (const [idx, ref] of images.slice(0, MAX_CHAT_IMAGES).entries()) {
-    const img = await resolveImageRef(ref).catch(() => null);
+    signal?.throwIfAborted();
+    const img = await resolveImageRef(ref, signal).catch(() => null);
+    signal?.throwIfAborted();
     if (!img) {
       failed++;
       continue;
@@ -223,7 +231,7 @@ async function attachImages(page, images) {
       `could not download any input image (${failed} failed — check the URLs)`
     );
   }
-  if (attached) await sleep(1000);
+  if (attached) await sleep(1000, undefined, { signal });
   return attached;
 }
 
@@ -348,10 +356,10 @@ async function waitForMedia({ page, base, kind, timeoutMs, signal, log }) {
   while (true) {
     elapsed = Date.now() - started;
     if (elapsed >= timeoutMs && !(busy && elapsed < timeoutMs * OVERRUN_FACTOR)) break;
-    if (signal?.aborted) throw new Error("Request aborted");
-    await sleep(MEDIA_POLL_MS);
+    await sleep(MEDIA_POLL_MS, undefined, { signal });
 
     const st = await readChatState(page);
+    signal?.throwIfAborted();
     if (st.approval) {
       await denyApprovals(page);
       denied = true;
@@ -384,7 +392,8 @@ async function waitForMedia({ page, base, kind, timeoutMs, signal, log }) {
           await sendPrompt(
             page,
             `Please attach the final ${kind} file here in the chat` +
-              (denied ? " instead of uploading it." : ", as a single attachment.")
+              (denied ? " instead of uploading it." : ", as a single attachment."),
+            signal
           );
           askedToAttach = true;
           textDoneAt = null;
@@ -454,28 +463,28 @@ export class MuseWebExecutor extends BaseExecutor {
 
     const key = `muse-web:${createHash("sha256").update(rawCookie).digest("hex").slice(0, 16)}`;
     const executablePath = resolveSystemChromeExecutable();
-    let pooled = await acquireBrowserContext(key, {
+    const options = {
       cookieDomain: ".muse.ai",
       cookieString: session.cookieHeader,
       ...(executablePath ? { executablePath } : {}),
-    });
+    };
+    let pooled = await acquireBrowserContext(key, options, signal);
     // Re-seed the pooled context with the freshly rotated cookies every
     // request; seeding at creation alone would go stale as muse.ai rotates.
     try {
-      await pooled.context.addCookies(toMuseCookies(session.cookieHeader));
+      await withImageSignal(signal, () => pooled.context.addCookies(toMuseCookies(session.cookieHeader)));
     } catch {
+      signal?.throwIfAborted();
       await releaseBrowserContext(key);
-      pooled = await acquireBrowserContext(key, {
-        cookieDomain: ".muse.ai",
-        cookieString: session.cookieHeader,
-        ...(executablePath ? { executablePath } : {}),
-      });
+      pooled = await acquireBrowserContext(key, options, signal);
     }
 
-    const page = await pooled.context.newPage();
-    await page.goto(NEW_THREAD_URL, { waitUntil: "domcontentloaded", timeout: PAGE_READY_TIMEOUT_MS });
-    await waitForThreadReady(page);
-    return { key, page };
+    const page = await openBrowserResource(signal, () => pooled.context.newPage());
+    return runWithBrowserAbort(signal, page, async () => {
+      await page.goto(NEW_THREAD_URL, { waitUntil: "domcontentloaded", timeout: PAGE_READY_TIMEOUT_MS });
+      await waitForThreadReady(page, signal);
+      return { key, page };
+    }, { keepOpen: true });
   }
 
   async execute({ model, body, stream, credentials, signal, log }) {
@@ -528,6 +537,7 @@ export class MuseWebExecutor extends BaseExecutor {
       // status instead of a stream that errors on first read.
       const opened = await this._openThreadPage(credentials, { signal, log });
       page = opened.page;
+      signal?.throwIfAborted();
 
       const base = await readChatState(page);
       await attachImages(page, images);
@@ -653,21 +663,20 @@ export class MuseWebExecutor extends BaseExecutor {
 
     for (let i = 0; i < Math.max(1, n); i++) {
       const { page } = await this._openThreadPage(credentials, { signal, log });
-      try {
+      results.push(await runWithBrowserAbort(signal, page, async () => {
         const base = await readChatState(page);
-        if (images?.length) await attachImages(page, images);
-        await sendPrompt(page, mediaPrompt);
+        if (images?.length) await attachImages(page, images, signal);
+        await sendPrompt(page, mediaPrompt, signal);
         const att = await waitForMedia({ page, base, kind, timeoutMs, signal, log });
+        signal?.throwIfAborted();
         const media = await downloadMedia(page, att, kind);
-        results.push({
+        return {
           b64: media.b64,
           mime: media.mime,
           ...(att.w ? { width: att.w } : {}),
           ...(att.h ? { height: att.h } : {}),
-        });
-      } finally {
-        await page.close().catch(() => {});
-      }
+        };
+      }));
     }
     return results;
   }

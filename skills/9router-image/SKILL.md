@@ -76,7 +76,7 @@ Common fields above work everywhere. These add/override:
 |---|---|---|
 | `openai`, `minimax`, `openrouter`, `recraft` | `quality`, `style`, `response_format` | Standard OpenAI shape |
 | `gemini` (nano-banana) | — | Only `prompt`; ignores `size`/`n` |
-| `codex` (gpt-5.4-image) | `image`, `images[]`, `image_detail`, `output_format`, `background` | SSE stream; **ChatGPT Plus/Pro required** |
+| `codex` (gpt-5.4-image) | `image`, `images[]`, `image_detail`, `output_format`, `background` | Optional SSE; ChatGPT Free is not supported |
 | `huggingface` | — | Only `prompt`; returns single image |
 | `nanobanana` | `image`, `images[]` (edit mode) | `size` → aspect ratio; async polling |
 | `fal-ai` | `image` (img2img) | `n` → `num_images`; `size` → ratio; async |
@@ -84,3 +84,11 @@ Common fields above work everywhere. These add/override:
 | `black-forest-labs` (FLUX) | `image` (ref) | `size` → exact `width`/`height`; async |
 | `runwayml` | `image` (ref) | `size` → ratio; async; video models exist |
 | `sdwebui`, `comfyui` | — | Localhost noAuth (`:7860` / `:8188`) |
+
+### Codex OAuth
+
+- Pass a reference in `image` or several in `images` (an `image` array also works). Each reference is a URL, data URL, base64 string, or `{ "image_url": "..." }`.
+- When Codex reports token usage, JSON and SSE `done` include `usage` with `prompt_tokens`, `completion_tokens`, and `total_tokens`. Binary returns the first image and puts the same JSON object in `X-Image-Usage`.
+- Codex OAuth draws on the connected ChatGPT account, not OpenAI API-key billing. Budget images alongside Codex chat and CLI on that account; the upstream can also impose image-specific limits. Different 9Router keys or connections do not grant extra upstream quota for the same account.
+- Quota responses can include `error.code: "usage_limit_reached"` and `error.resets_at` (Unix seconds) when Codex supplies a reset. At pool exhaustion, `resets_at` and `Retry-After` reflect the same earliest eligible gateway cooldown, which can be shorter than the upstream reset.
+- `CODEX_IMAGE_TIMEOUT_MS` (default `360000`) starts after routing the first Codex attempt. Account retries, Codex combo members, and response reads share it. Expiry returns HTTP 504 or an SSE `error` with `code: "gateway_timeout"` if streaming already started. Non-Codex fallback can still run.

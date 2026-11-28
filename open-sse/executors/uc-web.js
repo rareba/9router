@@ -3,6 +3,7 @@
 // (must include the durable Clerk `__client` cookie). A short-lived `__session`
 // JWT is minted from Clerk per request; the account uid comes from the minted
 // token's claims. Ported from OmniRoute's uc persona paths.
+import { setTimeout as sleep } from "node:timers/promises";
 import { BaseExecutor } from "./base.js";
 
 const UC_ORIGIN = "https://uncensored.com";
@@ -276,13 +277,13 @@ function aspectFor(size, allowedAspects) {
 async function pollResultUrl(url, { signal, log, intervalMs = POLL_INTERVAL_MS, timeoutMs = POLL_TIMEOUT_MS }) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (signal?.aborted) throw new Error("aborted");
-    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    await sleep(intervalMs, undefined, { signal });
     let status = 0;
     try {
       const res = await fetch(url, { method: "HEAD", headers: { Referer: `${UC_ORIGIN}/` }, signal });
       status = res.status;
     } catch {
+      signal?.throwIfAborted();
       status = 0; // transient network — keep polling
     }
     if (status === 200) return;
@@ -339,6 +340,7 @@ export class UcWebExecutor extends BaseExecutor {
     if (kind !== "image" && kind !== "video") throw new Error("uc-web supports image and video generation only");
     if (!prompt?.trim()) throw new Error("prompt is required");
 
+    signal?.throwIfAborted();
     const cookieHeader = String(credentials?.apiKey || "");
     const { jwt, uid, rotatedClient } = await mintSession(cookieHeader, signal);
     // Clerk rotates `__client` per call; hand the new value back so the caller

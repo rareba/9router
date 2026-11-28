@@ -373,6 +373,51 @@ async function getDispatcher(proxyUrl, insecure = false, forceFreshSocket = fals
   return proxyDispatchers.get(key);
 }
 
+// Use only DNS records already validated by the caller. Do not use the shared
+// agents, DNS bypass, automatic redirects, or insecure TLS fallback here.
+export async function fetchPinned(url, addresses, signal) {
+  const { Agent, Client, ProxyAgent } = await import("undici");
+  signal.throwIfAborted();
+  const proxyUrl = normalizeProxyUrl(getEnvProxyUrl(url));
+  const tls = { ecdhCurve: TLS_ECDH_CURVE, rejectUnauthorized: true };
+  const { address, family } = addresses[0];
+  let dispatcher;
+  if (proxyUrl) {
+    // ponytail: Pin HTTP(S) CONNECT only; add other transports after verifying their pinning.
+    if (!/^https?:$/.test(new URL(proxyUrl).protocol)) throw new Error("Unsupported proxy for pinned fetch");
+    // Rewrite only CONNECT so Host and TLS identity still come from the origin URL.
+    const ip = family === 6 ? `[${address}]` : address;
+    const authority = `${ip}:${url.port || (url.protocol === "https:" ? HTTPS_PORT : 80)}`;
+    dispatcher = new ProxyAgent({
+      uri: proxyUrl,
+      proxyTunnel: true,
+      proxyTls: { rejectUnauthorized: true },
+      requestTls: tls,
+      clientFactory: (origin, options) => new Client(origin, options).compose(
+        (dispatch) => (opts, handler) => dispatch({
+          ...opts,
+          path: authority,
+          headers: { ...opts.headers, host: authority },
+        }, handler)
+      ),
+    });
+  } else {
+    dispatcher = new Agent({
+      connect: {
+        ...EYEBALLS_CONNECT,
+        ...tls,
+        lookup: (_host, { all }, done) => all ? done(null, addresses) : done(null, address, family),
+      },
+    });
+  }
+  try {
+    return await rawFetch(url, { signal, redirect: "manual", dispatcher });
+  } finally {
+    // close() drains in-flight responses; the caller bounds and cancels reads.
+    void dispatcher.close().catch(() => {});
+  }
+}
+
 function isBodyReplaySafe(body) {
   return !(body && typeof body.getReader === "function" && body.locked);
 }

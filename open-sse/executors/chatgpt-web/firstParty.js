@@ -6,6 +6,8 @@
 // pinned), bridge them onto `window`, and drive the request path through them.
 // The hot path never touches the composer, model picker, or bearer tokens.
 
+import { setTimeout as sleep } from "node:timers/promises";
+
 const CHATGPT_ORIGIN = "https://chatgpt.com";
 const CHATGPT_ASSET_PATH_RE =
   /^\/(?:cdn|unauth-mweb|auth-mweb)\/(?:assets|scripts)\/[A-Za-z0-9._-]+\.js$/;
@@ -180,12 +182,13 @@ export function extractChatGptWebFirstPartyAssetReferences(source, parentAssetUr
   return references;
 }
 
-async function readAssetSource(url) {
+async function readAssetSource(url, signal) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), ASSET_FETCH_TIMEOUT_MS);
   timeout.unref?.();
   try {
-    const response = await fetch(url, { signal: controller.signal });
+    const fetchSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    const response = await fetch(url, { signal: fetchSignal });
     if (!response.ok) throw new Error("ChatGPT Web first-party asset could not be loaded");
     const declared = Number(response.headers.get("content-length") ?? "0");
     if (Number.isFinite(declared) && declared > MAX_ASSET_SOURCE_BYTES) {
@@ -216,7 +219,7 @@ async function collectPageAssetCandidates(page) {
   return collectChatGptWebFirstPartyAssetCandidates(sources.resourceUrls, sources.modulePreloadUrls);
 }
 
-async function inspectFirstPartyAsset(candidate, state) {
+async function inspectFirstPartyAsset(candidate, state, signal) {
   let assetUrl;
   try {
     assetUrl = requireChatGptAssetUrl(candidate);
@@ -238,8 +241,9 @@ async function inspectFirstPartyAsset(candidate, state) {
 
   let source;
   try {
-    source = await readAssetSource(assetUrl);
+    source = await readAssetSource(assetUrl, signal);
   } catch (error) {
+    signal?.throwIfAborted();
     state.lastError = discoveryError(error, "ChatGPT asset discovery failed");
     return null;
   }
@@ -292,17 +296,18 @@ async function inspectFirstPartyAsset(candidate, state) {
   }
 }
 
-async function scanQueuedFirstPartyAssets(state) {
+async function scanQueuedFirstPartyAssets(state, signal) {
   while (state.index < state.queue.length && state.visited.size < MAX_DISCOVERY_ASSETS) {
+    signal?.throwIfAborted();
     const candidate = state.queue[state.index];
     state.index += 1;
-    const result = await inspectFirstPartyAsset(candidate, state);
+    const result = await inspectFirstPartyAsset(candidate, state, signal);
     if (result) return result;
   }
   return null;
 }
 
-async function discoverFirstPartyModule(page) {
+async function discoverFirstPartyModule(page, signal) {
   const state = {
     queue: [...(lastKnownModuleAssetUrl ? [lastKnownModuleAssetUrl] : [])],
     visited: new Set(),
@@ -314,11 +319,12 @@ async function discoverFirstPartyModule(page) {
   const deadline = Date.now() + MODULE_DISCOVERY_TIMEOUT_MS;
 
   while (Date.now() <= deadline && state.visited.size < MAX_DISCOVERY_ASSETS) {
+    signal?.throwIfAborted();
     state.queue.push(...(await collectPageAssetCandidates(page)));
-    const result = await scanQueuedFirstPartyAssets(state);
+    const result = await scanQueuedFirstPartyAssets(state, signal);
     if (result) return result;
     if (Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, MODULE_DISCOVERY_POLL_MS));
+      await sleep(MODULE_DISCOVERY_POLL_MS, undefined, { signal });
     }
   }
   throw new Error("ChatGPT Web first-party request module was not loaded");
@@ -450,14 +456,16 @@ export function describeBridgeLoadFailure(signals) {
   return `${base}: ${ranked.kind}: ${ranked.detail}`;
 }
 
-export async function ensureFirstPartyBridge(page) {
+export async function ensureFirstPartyBridge(page, signal) {
+  signal?.throwIfAborted();
   const ready = await page.evaluate((key) => {
     const root = globalThis;
     return typeof root[key] === "object" && root[key] !== null;
   }, FIRST_PARTY_BRIDGE_KEY);
   if (ready) return;
 
-  const { assetUrl, contract } = await discoverFirstPartyModule(page);
+  const { assetUrl, contract } = await discoverFirstPartyModule(page, signal);
+  signal?.throwIfAborted();
   const moduleSource = buildBridgeModuleSource(assetUrl, contract);
   const collected = collectBridgeFailureSignals(page, assetUrl);
   try {

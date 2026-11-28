@@ -6,12 +6,12 @@
 // (possibly blob:) image in-page as base64. Verified live: 1024×572 blob image
 // in ~26s.
 
+import { setTimeout as sleep } from "node:timers/promises";
+
 const POLL_INTERVAL_MS = 1000;
 const IMAGE_TIMEOUT_MS = 120000;
 const FIRST_TOKEN_TIMEOUT_MS = 30000;
 const MIN_IMAGE_EDGE = 100;
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const READ_IMAGE_STATE = `(() => {
   const msgs = [...document.querySelectorAll('model-response, message-content')];
@@ -99,11 +99,12 @@ export async function waitForGeminiImage(page, { timeoutMs = IMAGE_TIMEOUT_MS, s
   let sawActivity = false;
 
   while (true) {
-    if (signal?.aborted) throw new Error("Request aborted");
+    signal?.throwIfAborted();
     if (Date.now() - started > timeoutMs) throw new Error("Gemini image generation timed out");
-    await sleep(POLL_INTERVAL_MS);
+    await sleep(POLL_INTERVAL_MS, undefined, { signal });
 
     const st = await readImageState(page);
+    signal?.throwIfAborted();
     if (st.count > 0 || st.generating) sawActivity = true;
     if (!sawActivity && Date.now() - started > FIRST_TOKEN_TIMEOUT_MS) {
       throw new Error("no first sign of activity from Gemini");

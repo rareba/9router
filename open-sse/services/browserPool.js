@@ -22,7 +22,10 @@
 // cost. Set NINEROUTER_BROWSER_POOL=off to fully disable.
 
 import { Buffer } from "node:buffer";
+import { setTimeout as sleep } from "node:timers/promises";
 import { loadRuntimeDep } from "./lazyRuntime.js";
+import { openBrowserResource, runWithBrowserAbort } from "../utils/browserAbort.js";
+import { withImageSignal } from "../utils/withImageSignal.js";
 
 import { connectObscuraBrowser } from "./obscura.js";
 import { ensureVirtualDisplay, stopVirtualDisplay } from "./virtualDisplay.js";
@@ -123,6 +126,7 @@ function evictStaleContexts() {
   for (const [key, pending] of state.pendingContexts) {
     if (now - pending.createdAt > PENDING_TTL_MS) {
       state.pendingContexts.delete(key);
+      pending.controller.abort();
       state.metrics.contextsEvicted++;
     }
   }
@@ -229,11 +233,13 @@ async function launchBrowser(options) {
   const launch = (async () => {
     const browser = await launchBrowserInstance(options, headless);
 
-    if (state.generation !== generation) {
+    if (state.generation !== generation || state.pendingContexts.size === 0) {
+      clearBrowserLaunch(headless, launch);
       await browser.close().catch(() => {});
-      throw new Error("Pool shut down during browser launch");
+      throw new Error("Pool no longer needs the launched browser");
     }
     setCurrentBrowser(headless, browser);
+    resetIdleTimer();
     state.metrics.browserLaunches++;
     return browser;
   })();
@@ -274,12 +280,6 @@ function parseCookieString(raw, domain) {
     .filter(Boolean);
 }
 
-// Clear a key from the pending-creation map once its promise settles, counting failures.
-function settlePendingContext(key, failed) {
-  if (failed) state.metrics.contextCreateFailures++;
-  state.pendingContexts.delete(key);
-}
-
 // Seed a freshly created context with whatever session material the caller
 // supplied — cookies for cookie-auth providers, localStorage for the ones whose
 // session is a Bearer JWT the page reads at boot.
@@ -308,7 +308,7 @@ async function seedContextSession(context, options) {
   );
 }
 
-async function createWarmupPage(context, warmupUrl) {
+async function createWarmupPage(context, warmupUrl, signal) {
   if (!warmupUrl) return null;
   let page = null;
   try {
@@ -316,9 +316,10 @@ async function createWarmupPage(context, warmupUrl) {
     await page.goto(warmupUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
     // Give the warmup a moment for upstream status/auth/country requests. The
     // first chat request otherwise pays this cost on the hot path.
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await sleep(1500, undefined, { signal });
     return page;
   } catch {
+    signal.throwIfAborted();
     await page?.close().catch(() => {});
     return null;
   }
@@ -336,7 +337,8 @@ async function createWarmupPage(context, warmupUrl) {
  *   headless          — false for flows that reject headless Chromium
  *   executablePath    — system Chrome path, headed contexts only
  */
-export async function acquireBrowserContext(key, options) {
+export async function acquireBrowserContext(key, options, signal) {
+  signal?.throwIfAborted();
   if (!isPoolEnabled()) {
     throw new Error(
       "browserPool: NINEROUTER_BROWSER_POOL=off — context requested but pool is disabled"
@@ -353,56 +355,62 @@ export async function acquireBrowserContext(key, options) {
     return existing;
   }
 
-  // Dedup concurrent creations for the same key
-  const pending = state.pendingContexts.get(poolKey);
-  if (pending) return pending.promise;
-
-  const createPromise = (async () => {
-    const browser = await launchBrowser(options);
-    const isStealth = headless && (state.engine === "obscura" || state.cloakLaunch !== null);
-    const context = await browser.newContext({
-      userAgent: options.userAgent || DEFAULT_USER_AGENT,
-      locale: options.locale || "en-US",
-      timezoneId: options.timezone || "America/New_York",
-      viewport: { width: 1280, height: 800 },
-      ...(options.storageState ? { storageState: options.storageState } : {}),
-    });
-
-    await seedContextSession(context, options);
-    const warmupPage = await createWarmupPage(context, options.warmupUrl);
-
-    // Guard: if shutdownPool() ran while we were creating this context,
-    // the browser we obtained is now closed. Close our temp context and
-    // throw so the caller knows to retry.
-    if (currentBrowser(headless) !== browser) {
-      await context.close().catch(() => {});
-      if (warmupPage) {
-        await warmupPage.close().catch(() => {});
-      }
-      throw new Error("Pool shut down during context creation");
-    }
-
-    const pooled = {
-      id: poolKey,
-      context,
-      warmupPage,
-      lastUsed: Date.now(),
-      isStealth,
+  let pending = state.pendingContexts.get(poolKey);
+  if (!pending) {
+    const controller = new AbortController();
+    pending = {
+      controller, waiters: 0, createdAt: Date.now(),
+      promise: createPooledContext(poolKey, options, headless, controller.signal),
     };
-    state.contexts.set(poolKey, pooled);
-    state.metrics.contextsCreated++;
-    state.lastActivity = Date.now();
-    resetIdleTimer();
-    startEvictTimer();
-    return pooled;
-  })();
+    state.pendingContexts.set(poolKey, pending);
+    const settle = (failed) => {
+      if (failed && !controller.signal.aborted) state.metrics.contextCreateFailures++;
+      if (state.pendingContexts.get(poolKey) === pending) state.pendingContexts.delete(poolKey);
+    };
+    pending.promise.then(() => settle(false), () => settle(true));
+  }
 
-  state.pendingContexts.set(poolKey, { promise: createPromise, createdAt: Date.now() });
-  createPromise
-    .then(() => settlePendingContext(poolKey, false))
-    .catch(() => settlePendingContext(poolKey, true));
+  pending.waiters++;
+  try {
+    return await withImageSignal(signal, () => pending.promise);
+  } finally {
+    // Context creation is shared. Cancel it only when its last waiter leaves.
+    if (--pending.waiters === 0 && state.pendingContexts.get(poolKey) === pending) {
+      state.pendingContexts.delete(poolKey);
+      pending.controller.abort();
+    }
+  }
+}
 
-  return createPromise;
+async function createPooledContext(key, options, headless, signal) {
+  const browser = await withImageSignal(signal, () => launchBrowser(options));
+  const isStealth = headless && (state.engine === "obscura" || state.cloakLaunch !== null);
+  const context = await openBrowserResource(signal, () => browser.newContext({
+    userAgent: options.userAgent || DEFAULT_USER_AGENT,
+    locale: options.locale || "en-US",
+    timezoneId: options.timezone || "America/New_York",
+    viewport: { width: 1280, height: 800 },
+    ...(options.storageState ? { storageState: options.storageState } : {}),
+  }));
+  const warmupPage = await runWithBrowserAbort(signal, context, async () => {
+    await seedContextSession(context, options);
+    signal.throwIfAborted();
+    return createWarmupPage(context, options.warmupUrl, signal);
+  }, { keepOpen: true });
+
+  if (signal.aborted || currentBrowser(headless) !== browser) {
+    await context.close().catch(() => {});
+    signal.throwIfAborted();
+    throw new Error("Pool shut down during context creation");
+  }
+
+  const pooled = { id: key, context, warmupPage, lastUsed: Date.now(), isStealth };
+  state.contexts.set(key, pooled);
+  state.metrics.contextsCreated++;
+  state.lastActivity = Date.now();
+  resetIdleTimer();
+  startEvictTimer();
+  return pooled;
 }
 
 export async function openPage(pooled) {
@@ -440,6 +448,7 @@ export async function shutdownPool(reason) {
     clearInterval(state.evictTimer);
     state.evictTimer = null;
   }
+  for (const pending of state.pendingContexts.values()) pending.controller.abort();
   state.pendingContexts.clear();
   for (const [key, pooled] of state.contexts) {
     try {

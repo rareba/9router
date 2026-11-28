@@ -4,7 +4,9 @@
 // generator returning URLs or raw base64 parts. Ported from OmniRoute.
 import dns from "node:dns";
 import { isIP } from "node:net";
+import { setTimeout as sleep } from "node:timers/promises";
 import { BaseExecutor } from "./base.js";
+import { withImageSignal } from "../utils/withImageSignal.js";
 
 const BASE_URL = "https://veoaifree.com";
 const AJAX_URL = `${BASE_URL}/wp-admin/admin-ajax.php`;
@@ -68,11 +70,10 @@ function mergeSetCookies(context, response) {
 }
 
 async function sessionFetch(context, url, init = {}) {
+  context.signal?.throwIfAborted();
   const controller = new AbortController();
+  const signal = context.signal ? AbortSignal.any([context.signal, controller.signal]) : controller.signal;
   const timer = setTimeout(() => controller.abort(new Error("veoaifree request timed out")), FETCH_TIMEOUT_MS);
-  const abort = () => controller.abort(context.signal?.reason || new Error("aborted"));
-  if (context.signal?.aborted) abort();
-  else context.signal?.addEventListener("abort", abort, { once: true });
   try {
     const headers = {
       "User-Agent": USER_AGENT,
@@ -80,12 +81,11 @@ async function sessionFetch(context, url, init = {}) {
       ...(init.headers || {}),
     };
     if (context.cookieHeader && headers.Cookie === undefined) headers.Cookie = context.cookieHeader;
-    const response = await fetch(url, { ...init, headers, signal: controller.signal });
+    const response = await fetch(url, { ...init, headers, signal });
     mergeSetCookies(context, response);
     return response;
   } finally {
     clearTimeout(timer);
-    context.signal?.removeEventListener("abort", abort);
   }
 }
 
@@ -119,7 +119,7 @@ async function downloadArtifact(context, artifactUrl) {
   for (let redirect = 0; redirect <= ARTIFACT_MAX_REDIRECTS; redirect++) {
     const url = new URL(currentUrl);
     if (url.protocol !== "https:") throw new Error("artifact URL must use HTTPS");
-    await assertPublicHost(url.hostname);
+    await withImageSignal(context.signal, () => assertPublicHost(url.hostname));
     const response = await sessionFetch(context, url.toString(), { method: "GET", redirect: "manual" });
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get("location");
@@ -147,9 +147,10 @@ async function downloadArtifactWithRetry(context, artifactUrl) {
     try {
       return await downloadArtifact(context, artifactUrl);
     } catch (error) {
+      context.signal?.throwIfAborted();
       if (!error.retryable) throw error;
       lastError = error;
-      await new Promise((resolve) => setTimeout(resolve, ARTIFACT_READY_RETRY_INTERVAL_MS));
+      await sleep(ARTIFACT_READY_RETRY_INTERVAL_MS, undefined, { signal: context.signal });
     }
   }
   throw lastError || new Error("artifact did not become available in time");
@@ -203,8 +204,7 @@ export class VeoAiFreeWebExecutor extends BaseExecutor {
     }
 
     for (let poll = 0; poll < MAX_POLLS; poll++) {
-      if (signal?.aborted) throw new Error("aborted");
-      await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+      await sleep(POLL_INTERVAL_MS, undefined, { signal });
       const pollResult = (await postAjax(context, nonce, { sceneData, actionType: "final-video-results" })).trim();
       if (!pollResult || pollResult === "0" || pollResult.toLowerCase().includes("error")) continue;
       const url = pollResult.split(/[,\n]/).map((part) => part.trim()).find((part) => /^https?:\/\//i.test(part));

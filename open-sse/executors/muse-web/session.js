@@ -172,6 +172,7 @@ export async function renewSession(rawCookieHeader, { wakeVm = true, timeoutMs =
     /* non-JSON body — meta stays empty */
   }
 
+  signal?.throwIfAborted();
   const meta = {
     session_status: bodyJson.status,
     vm_id: bodyJson.vm_id,
@@ -202,6 +203,7 @@ export async function renewSession(rawCookieHeader, { wakeVm = true, timeoutMs =
     }
   }
 
+  signal?.throwIfAborted();
   const renewedHeader = cookieHeaderOf(Object.entries(jar).map(([name, value]) => ({ name, value })));
   if (meta.session_status && meta.session_status !== "assigned") {
     // Not fatal on its own — the page may still load — but surface it for logs.

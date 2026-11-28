@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import {
   getProviderCredentials,
   markAccountUnavailable,
@@ -12,7 +13,7 @@ import { handleImageGenerationCore } from "open-sse/handlers/imageGenerationCore
 import { getImageAdapter } from "open-sse/handlers/imageProviders/index.js";
 import { withImageSignal } from "open-sse/handlers/imageProviders/_base.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
-import { CODEX_IMAGE_TIMEOUT_MS, ERROR_TYPES, HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
+import { CODEX_IMAGE_TIMEOUT_MS, HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { handleComboChat } from "open-sse/services/combo.js";
 import * as log from "../utils/logger.js";
@@ -70,24 +71,39 @@ export async function handleImageGeneration(request) {
   if (typeof modelStr !== "string" || !modelStr) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
   if (typeof body.prompt !== "string" || !body.prompt) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing required field: prompt");
 
-  // Per-key access control: requested target, before combo expansion.
-  const keyAccessDenied = await enforceKeyAccess(await getKeyAccessContext(request), modelStr);
-  if (keyAccessDenied) return keyAccessDenied;
-
-  const deadline = AbortSignal.timeout(CODEX_IMAGE_TIMEOUT_MS);
-  const signal = AbortSignal.any([request.signal, deadline]);
-  const generate = async (input, target) => {
-    const modelInfo = await getModelInfo(target);
-    if (!modelInfo.provider) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
-    const modelSignal = modelInfo.provider === "codex" ? signal : undefined;
-    return withImageSignal(modelSignal, () => handleSingleModelImage(input, modelInfo, {
-      wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint: url.pathname, signal: modelSignal,
-    }));
+  let codexSignal;
+  let memberSignal = request.signal;
+  const deadlineFailure = (error) => {
+    request.signal.throwIfAborted();
+    if (!memberSignal.aborted || (error !== memberSignal.reason && error?.cause !== memberSignal.reason)) throw error;
+    return errorResponse(HTTP_STATUS.GATEWAY_TIMEOUT, "Codex image generation deadline exceeded");
   };
 
-  // Share a deadline across Codex combo members, not one timer per fallback.
-  const comboModels = await getComboModels(modelStr);
   try {
+    // Check access on the requested target before expanding a combo.
+    const keyAccessDenied = await withImageSignal(request.signal, async () =>
+      enforceKeyAccess(await getKeyAccessContext(request), modelStr));
+    if (keyAccessDenied) return keyAccessDenied;
+
+    const comboModels = await withImageSignal(request.signal, () => getComboModels(modelStr));
+    const generate = async (input, target) => {
+      const modelInfo = await withImageSignal(request.signal, () => getModelInfo(target));
+      if (!modelInfo.provider) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
+      // Start after routing, once for all Codex attempts; other providers use only client cancellation.
+      const modelSignal = modelInfo.provider === "codex"
+        ? (codexSignal ??= AbortSignal.any([request.signal, AbortSignal.timeout(CODEX_IMAGE_TIMEOUT_MS)]))
+        : undefined;
+      memberSignal = modelSignal ?? request.signal;
+      try {
+        return await withImageSignal(memberSignal, () => handleSingleModelImage(input, modelInfo, {
+          wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint: url.pathname,
+          signal: modelSignal, waitForImage: Boolean(comboModels),
+        }));
+      } catch (error) {
+        return deadlineFailure(error);
+      }
+    };
+
     if (!comboModels) return await generate(body, modelStr);
     const comboStrategies = settings.comboStrategies || {};
     const comboStrategy = comboStrategies[modelStr]?.fallbackStrategy || settings.comboStrategy || "fallback";
@@ -101,18 +117,23 @@ export async function handleImageGeneration(request) {
       comboName: modelStr,
       comboStrategy,
       comboStickyLimit,
-      signal,
+      signal: request.signal,
       imageResponse: true,
+      async waitForCooldown(ms) {
+        try {
+          await delay(ms, undefined, { signal: memberSignal });
+        } catch (error) {
+          return deadlineFailure(error);
+        }
+      },
     });
   } catch (error) {
-    if (!signal.aborted || error !== signal.reason) throw error;
-    return signal.reason === deadline.reason
-      ? errorResponse(HTTP_STATUS.GATEWAY_TIMEOUT, "Codex image generation deadline exceeded")
-      : errorResponse(HTTP_STATUS.REQUEST_TIMEOUT, "Image request cancelled", null, { code: "request_cancelled" });
+    if (!request.signal.aborted || error !== request.signal.reason) throw error;
+    return errorResponse(HTTP_STATUS.REQUEST_TIMEOUT, "Image request cancelled", null, { code: "request_cancelled" });
   }
 }
 
-async function handleSingleModelImage(body, { provider, model }, { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint, signal }) {
+async function handleSingleModelImage(body, { provider, model }, { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint, signal, waitForImage }) {
   // noAuth providers — no credential needed
   if (NO_AUTH_PROVIDERS.has(provider)) {
     const result = await handleImageGenerationCore({
@@ -127,19 +148,25 @@ async function handleSingleModelImage(body, { provider, model }, { wantsStream, 
 
   // Credentialed providers — fallback loop
   const excludeConnectionIds = new Set();
+  const adapter = getImageAdapter(provider);
+  const imageQuota = provider === "codex";
   let lastFailure = null;
 
   while (true) {
     signal?.throwIfAborted();
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { preferredConnectionId });
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { preferredConnectionId, imageQuota });
     signal?.throwIfAborted();
 
     if (!credentials || credentials.allRateLimited) {
       if (credentials?.allRateLimited) {
+        if (imageQuota) {
+          const status = Number(credentials.lastErrorCode) || HTTP_STATUS.SERVICE_UNAVAILABLE;
+          const message = `[${provider}/${model}] ${credentials.lastError || "Unavailable"}`;
+          return unavailableResponse(status, message, credentials.retryAfter, credentials.retryAfterHuman, null, credentials.lastErrorDetails ?? {});
+        }
         const errorMsg = lastFailure?.error || credentials.lastError || "Unavailable";
         const status = lastFailure?.status || Number(credentials.lastErrorCode) || HTTP_STATUS.SERVICE_UNAVAILABLE;
-        const details = provider === "codex" ? lastFailure?.details || {} : null;
-        return unavailableResponse(status, `[${provider}/${model}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman, null, details);
+        return unavailableResponse(status, `[${provider}/${model}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman);
       }
       return lastFailure?.response || errorResponse(lastFailure?.status || HTTP_STATUS.BAD_REQUEST, lastFailure?.error || `No credentials for provider: ${provider}`);
     }
@@ -149,7 +176,6 @@ async function handleSingleModelImage(body, { provider, model }, { wantsStream, 
 
     // Skip accounts the adapter knows cannot generate images (e.g. ChatGPT Free on codex)
     // without locking them: they stay usable for chat.
-    const adapter = getImageAdapter(provider);
     if (adapter?.canUseCredentials && !adapter.canUseCredentials(refreshedCredentials)) {
       log.info("IMAGE", `[${provider}/${model}] skip connection ${credentials.connectionId.slice(0, 8)}: plan not entitled to image generation`);
       excludeConnectionIds.add(credentials.connectionId);
@@ -162,14 +188,13 @@ async function handleSingleModelImage(body, { provider, model }, { wantsStream, 
       modelInfo: { provider, model },
       credentials: refreshedCredentials,
       streamToClient: wantsStream,
+      waitForImage,
       binaryOutput,
       signal,
       onCredentialsRefreshed: async (newCreds) => {
         await updateProviderCredentials(credentials.connectionId, {
-          accessToken: newCreds.accessToken,
-          refreshToken: newCreds.refreshToken,
-          providerSpecificData: newCreds.providerSpecificData,
-          testStatus: "active"
+          ...newCreds,
+          existingProviderSpecificData: credentials.providerSpecificData,
         });
       },
       onUsage: (usage) => {
@@ -195,11 +220,11 @@ async function handleSingleModelImage(body, { provider, model }, { wantsStream, 
     signal?.throwIfAborted();
     if (result.success) return result.response;
 
-    const code = result.details?.code || ERROR_TYPES[result.status]?.code;
-    if (provider === "codex" && [code, result.details?.type].some((value) =>
-      ["model_not_found", "model_not_supported", "unsupported_model"].includes(value))) return result.response;
+    if (adapter?.isUnsupportedModel?.(result.details)) return result.response;
 
-    const { shouldFallback } = await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, result.resetsAtMs);
+    const { shouldFallback } = await markAccountUnavailable(
+      credentials.connectionId, result.status, result.error, provider, model, result.resetsAtMs, result.details
+    );
     if (!shouldFallback) return result.response;
     excludeConnectionIds.add(credentials.connectionId);
     lastFailure = result;

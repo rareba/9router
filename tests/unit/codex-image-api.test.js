@@ -1,0 +1,380 @@
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, test, vi } from "vitest";
+
+const state = vi.hoisted(() => ({}));
+vi.mock("@/lib/localDb", () => ({
+  getSettings: async () => ({}),
+  getProviderConnections: async ({ provider }) => state.accounts.filter((account) => account.provider === provider),
+  getProviderConnectionById: async (id) => state.accounts.find((account) => account.id === id),
+  updateProviderConnection: async (id, update) => {
+    state.updates.push(update);
+    return Object.assign(state.accounts.find((account) => account.id === id), update);
+  },
+  getComboByName: async (name) => name === "image-combo" ? { models: state.models } : null,
+  getModelAliases: async () => state.aliases,
+  getProviderNodes: async () => [],
+  getProxyPools: async () => [],
+  validateApiKey: async () => null,
+}));
+vi.mock("@/models", () => ({ getProxyPoolById: async () => null }));
+vi.mock("@/lib/db/repos/apiKeysRepo.js", () => ({ getApiKeyByKey: async () => null }));
+vi.mock("@/lib/db/repos/combosRepo.js", () => ({ getCombos: async () => [] }));
+vi.mock("@/lib/usageDb.js", () => ({ saveRequestUsage: async ({ tokens }) => state.usage.push(tokens) }));
+vi.mock("open-sse/translator/concerns/image.js", () => ({ fetchImageAsBase64: () => assert.fail("Unexpected image preprocessing") }));
+vi.mock("open-sse/executors/index.js", async () => {
+  const { CodexExecutor } = await import("../../open-sse/executors/codex.js");
+  const codex = new CodexExecutor();
+  return { getExecutor: (provider) => provider === "codex" ? codex : null };
+});
+
+import { POST } from "../../src/app/api/v1/images/generations/route.js";
+import { getExecutor } from "open-sse/executors/index.js";
+import { withImageSignal } from "open-sse/handlers/imageProviders/_base.js";
+import { buildErrorBody } from "open-sse/utils/error.js";
+
+const account = (id) => ({ id, provider: "codex", providerSpecificData: { chatgptAccountId: id } });
+const data = ["first", "second"].map((text) => ({ b64_json: Buffer.from(text).toString("base64") }));
+const upstreamUsage = { input_tokens: 12, output_tokens: 34, total_tokens: 46 };
+const usage = { prompt_tokens: 12, completion_tokens: 34, total_tokens: 46 };
+const native = () => Response.json({ created: 123, data, usage: upstreamUsage });
+const event = (type, body) => `event: ${type}\ndata: ${JSON.stringify(body)}\n\n`;
+const readEvent = async (response, type) => {
+  const frame = (await response.text()).split("\n\n").find((block) => block.startsWith(`event: ${type}\n`));
+  assert.ok(frame, `missing ${type} event`);
+  return JSON.parse(frame.split("\ndata: ")[1]);
+};
+const items = data.map(({ b64_json }) => ({ type: "image_generation_call", result: b64_json }));
+const completed = () => new Response(items.map((item) => event("response.output_item.done", { item })).join("") +
+  event("response.completed", { response: { output: items, usage: upstreamUsage } }));
+const post = (body = {}, options = {}) => POST(new Request(`http://localhost/v1/images/generations${options.binary ? "?response_format=binary" : ""}`, {
+  method: "POST",
+  headers: options.stream ? { Accept: "text/event-stream" } : {},
+  signal: options.signal,
+  body: JSON.stringify({ model: "cx/gpt-image-2.5", prompt: "draw a cat", ...body }),
+}));
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+beforeEach(() => {
+  Object.assign(state, { accounts: [account("a")], models: [], aliases: {}, replies: [], calls: [], updates: [], usage: [] });
+  vi.stubGlobal("fetch", async (target, init) => {
+    state.calls.push({ target, ...init, body: typeof init?.body === "string" ? JSON.parse(init.body) : init?.body });
+    assert.ok(state.replies.length, `unexpected upstream call: ${target}`);
+    return state.replies.shift()(init);
+  });
+});
+
+test("native edits forward arrays of references, return all images and persist reported usage", async () => {
+  state.replies.push(native);
+  const response = await post({ images: ["YQ==", { image_url: "https://example.invalid/image.png" }], image: ["Yg=="] });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { created: 123, data, usage });
+  assert.match(state.calls[0].target, /\/images\/edits$/);
+  assert.deepEqual(state.calls[0].body.images.map(({ image_url }) => image_url), [
+    "data:image/png;base64,YQ==", "https://example.invalid/image.png", "data:image/png;base64,Yg==",
+  ]);
+  assert.deepEqual(state.usage, [usage]);
+  assert.equal((await post({ images: [{ image_url: 123 }] })).status, 400);
+  assert.equal(state.calls.length, 1);
+});
+
+test("native SSE done and binary carry the same usage without changing image bytes", async () => {
+  state.replies.push(native, native, () => Response.json({ data }));
+  assert.deepEqual(await readEvent(await post({}, { stream: true }), "done"), { created: 123, data, usage });
+  const binary = await post({}, { binary: true, stream: true });
+  assert.equal(binary.headers.get("content-type"), "image/png");
+  assert.equal(binary.headers.get("access-control-expose-headers"), "X-Image-Usage");
+  assert.deepEqual(JSON.parse(binary.headers.get("x-image-usage")), usage);
+  assert.equal(await binary.text(), "first");
+  assert.equal((await post({}, { binary: true })).headers.get("x-image-usage"), null);
+  assert.deepEqual(state.usage, [usage, usage]);
+});
+
+test("Responses delivers all images once in JSON and in a combo stream", async () => {
+  const model = "cx/gpt-6-sol-image";
+  state.models = [model, "cx/gpt-image-2.5"];
+  state.replies.push(completed, completed);
+  const result = await (await post({ model, images: ["YQ==", "Yg=="] })).json();
+  assert.deepEqual({ data: result.data, usage: result.usage }, { data, usage });
+  assert.deepEqual(state.calls[0].body.input[0].content.filter(({ type }) => type === "input_image")
+    .map(({ image_url }) => image_url), ["data:image/png;base64,YQ==", "data:image/png;base64,Yg=="]);
+  const done = await readEvent(await post({ model: "image-combo" }, { stream: true }), "done");
+  assert.deepEqual({ data: done.data, usage: done.usage }, { data, usage });
+  assert.equal(state.calls.length, 2);
+});
+
+test("quota errors expose the provider reset across account and combo exhaustion", async () => {
+  const now = 1_700_000_000_000;
+  vi.spyOn(Date, "now").mockReturnValue(now);
+  state.accounts.push(account("b"));
+  state.models = ["cx/gpt-image-2.5"];
+  const resets_at = now / 1000 + 73;
+  const error = { type: "usage_limit_reached", message: "Quota exhausted" };
+  state.replies.push(
+    () => Response.json({ error: { ...error, resets_at } }, { status: 429 }),
+    () => Response.json({ error: { ...error, resets_in_seconds: 90 } }, { status: 429 }),
+  );
+  const response = await post({ model: "image-combo" });
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get("retry-after"), "73");
+  assert.equal(response.headers.get("access-control-expose-headers"), "Retry-After");
+  const { error: reported } = await response.json();
+  assert.equal(reported.code, "usage_limit_reached");
+  assert.equal(reported.resets_at, resets_at);
+  assert.deepEqual(state.calls.map(({ headers }) => headers["chatgpt-account-id"]), ["a", "b"]);
+  const later = await post();
+  assert.equal(later.headers.get("retry-after"), "73");
+  assert.equal((await later.json()).error.resets_at, resets_at);
+  assert.equal(state.calls.length, 2);
+});
+
+test("unsupported models do not cycle or lock accounts; combo model fallback stays enabled", async () => {
+  state.accounts.push(account("b"));
+  state.models = ["cx/gpt-6-sol-image", "cx/gpt-image-2.5"];
+  const error = { message: "Model unavailable", code: "unsupported_model", type: "invalid_request_error", param: "model" };
+  const rejected = () => Response.json({ error }, { status: 404 });
+  state.replies.push(rejected, rejected, native);
+  const response = await post({ model: state.models[0] });
+  assert.equal(response.status, 404);
+  const { error: reported } = await response.json();
+  assert.deepEqual({ ...reported, message: error.message }, error);
+  assert.equal(state.calls.length, 1);
+  assert.equal((await post({ model: "image-combo" })).status, 200);
+  assert.deepEqual(state.calls.map(({ headers }) => headers["chatgpt-account-id"]), ["a", "a", "a"]);
+});
+
+test("response.failed machine fields survive both JSON and SSE", async () => {
+  const error = { message: "Invalid image", type: "invalid_request_error", code: "invalid_value", param: "input[0]" };
+  const failed = () => new Response(event("response.failed", { response: { error } }));
+  state.replies.push(failed, failed);
+  const body = { model: "cx/gpt-6-sol-image" };
+  assert.deepEqual(await readEvent(await post(body, { stream: true }), "error"), error);
+  const response = await post(body);
+  assert.equal(response.status, 502);
+  const { message, ...fields } = (await response.json()).error;
+  assert.match(message, /Invalid image/);
+  assert.deepEqual({ ...fields, message: error.message }, error);
+});
+
+function deadline() {
+  const controller = new AbortController();
+  vi.spyOn(AbortSignal, "timeout").mockReturnValue(controller.signal);
+  return () => controller.abort(new DOMException("Deadline expired", "TimeoutError"));
+}
+
+test("deadline covers account fallback and a stalled upstream body", async () => {
+  state.accounts.push(account("b"));
+  const expire = deadline();
+  state.replies.push(
+    () => Response.json({ error: { message: "Rate limit" } }, { status: 429 }),
+    () => new Response(new ReadableStream({ pull: expire }, { highWaterMark: 0 })),
+  );
+  const response = await post();
+  assert.equal(response.status, 504);
+  assert.equal((await response.json()).error.code, "gateway_timeout");
+  assert.deepEqual(state.calls.map(({ headers }) => headers["chatgpt-account-id"]), ["a", "b"]);
+  assert.ok(state.calls.every(({ signal }) => signal?.aborted));
+});
+
+test("deadline after SSE headers emits a terminal error and cancels the upstream reader", async () => {
+  const expire = deadline();
+  let cancelled = false;
+  state.replies.push(() => new Response(new ReadableStream({ cancel() { cancelled = true; } })));
+  const response = await post({ model: "cx/gpt-6-sol-image" }, { stream: true });
+  expire();
+  assert.equal((await readEvent(response, "error")).code, "gateway_timeout");
+  assert.ok(cancelled);
+});
+
+test("a bare alias cooldown cannot extend the Codex deadline", async () => {
+  const expire = deadline();
+  state.aliases = { "image-alias": "cx/gpt-image-2.5" };
+  state.models = ["image-alias", "cx/gpt-6-sol-image"];
+  state.replies.push(() => {
+    vi.spyOn(console, "log").mockImplementation((line) => {
+      if (line.includes("waiting 5000ms before next")) expire();
+    });
+    return Response.json({ error: { message: "Request not allowed" } }, { status: 503 });
+  });
+  const response = await post({ model: "image-combo" });
+  assert.equal(response.status, 504);
+  assert.equal(state.calls.length, 1);
+});
+
+test("cancelling the downstream SSE body cancels upstream without marking success", async () => {
+  const client = new AbortController();
+  const cancelled = Promise.withResolvers();
+  const reading = Promise.withResolvers();
+  state.accounts[0].lastError = "previous failure";
+  state.replies.push(() => new Response(new ReadableStream({
+    pull() { reading.resolve(); },
+    cancel() { cancelled.resolve(); },
+  }, { highWaterMark: 0 })));
+  const response = await post({ model: "cx/gpt-6-sol-image" }, { stream: true, signal: client.signal });
+  await reading.promise;
+  await response.body.cancel();
+  await cancelled.promise;
+  assert.equal(client.signal.aborted, false);
+  assert.equal(state.calls.length, 1);
+  assert.deepEqual(state.usage, []);
+  assert.deepEqual(state.updates, []);
+});
+
+test("a completed stream returns without EOF and deduplicates by identity, not bytes", async () => {
+  let cancelled = false;
+  const [first, second] = [{ ...items[0], id: "a" }, { ...items[0], id: "b" }];
+  state.replies.push(() => new Response(new ReadableStream({
+    start(controller) {
+      const frames = [first, first, second].map((item) => event("response.output_item.done", { item }));
+      frames.push(event("response.completed", { response: { output: [first, second], usage: upstreamUsage } }));
+      controller.enqueue(new TextEncoder().encode(frames.join("")));
+    },
+    cancel() { cancelled = true; },
+  })));
+  const response = await post({ model: "cx/gpt-6-sol-image" });
+  const result = await response.json();
+  assert.deepEqual(result.data, [data[0], data[0]]);
+  assert.deepEqual(result.usage, usage);
+  assert.ok(cancelled);
+});
+
+test("deadline aborts a stalled URL-backed binary download without recording usage", async () => {
+  const expire = deadline();
+  const started = Promise.withResolvers();
+  let cancelled = false;
+  const url = "https://example.invalid/image.png";
+  state.replies.push(
+    () => Response.json({ data: [{ url }], usage: upstreamUsage }),
+    ({ signal }) => new Promise((_, reject) => {
+      signal.addEventListener("abort", () => { cancelled = true; reject(signal.reason); }, { once: true });
+      started.resolve();
+    }),
+  );
+  const pending = post({}, { binary: true });
+  await started.promise;
+  expire();
+  assert.equal((await pending).status, 504);
+  assert.equal(state.calls[1].target, url);
+  assert.equal(state.calls[1].body, undefined);
+  assert.ok(cancelled);
+  assert.deepEqual(state.usage, []);
+});
+
+test("combo falls through an HTTP 200 SSE rejection and replays the successful member", async () => {
+  state.models = ["cx/gpt-6-sol-image", "cx/gpt-5.6-terra-image"];
+  const error = { code: "unsupported_model", message: "Unavailable model" };
+  const partial = event("response.image_generation_call.partial_image", { partial_image_b64: "YQ==", partial_image_index: 0 });
+  state.replies.push(
+    () => new Response(event("response.failed", { response: { error } })),
+    async () => new Response(partial + await completed().text()),
+  );
+  const response = await post({ model: "image-combo" }, { stream: true });
+  const output = await response.text();
+  assert.equal(response.status, 200);
+  assert.match(output, /event: partial_image/);
+  assert.match(output, /event: done/);
+  assert.doesNotMatch(output, /event: error/);
+  assert.deepEqual(state.calls.map(({ body }) => body.model), ["gpt-6-sol", "gpt-5.6-terra"]);
+  assert.deepEqual(state.usage, [usage]);
+});
+
+test("exhausted combo keeps the earliest member's quota envelope", async () => {
+  const now = 1_700_000_000_000;
+  vi.spyOn(Date, "now").mockReturnValue(now);
+  state.models = ["cx/gpt-image-2.5", "cx/gpt-6-sol-image"];
+  for (const seconds of [90, 30]) {
+    state.replies.push(() => Response.json({ error: { type: "usage_limit_reached", resets_in_seconds: seconds } }, { status: 429 }));
+  }
+  const response = await post({ model: "image-combo" });
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get("Retry-After"), "30");
+  assert.equal((await response.json()).error.resets_at, now / 1000 + 30);
+});
+
+test("structured quota codes outrank unsupported-model wording; generic 404 still rotates", async () => {
+  state.accounts.push(account("b"), account("c"));
+  state.replies.push(
+    () => Response.json({ error: { code: "rate_limit_exceeded", message: "model is not supported when using Codex" } }, { status: 429 }),
+    () => Response.json({ error: { message: "Not found" } }, { status: 404 }),
+    native,
+  );
+  assert.equal((await post()).status, 200);
+  assert.deepEqual(state.calls.map(({ headers }) => headers["chatgpt-account-id"]), ["a", "b", "c"]);
+});
+
+test("ordinary 429 keeps a normalized message and filters machine fields", async () => {
+  const message = "Slow down";
+  state.replies.push(() => Response.json({ error: { message, code: "rate_limit_exceeded" } }, { status: 429 }));
+  const error = (await (await post()).json()).error;
+  assert.match(error.message, /Slow down/);
+  assert.doesNotMatch(error.message, /\{"error"/);
+  assert.deepEqual(buildErrorBody(429, message, { code: "limited", message: "untrusted", extra: "ignore", resets_at: 123 }).error, {
+    message, code: "limited", type: "rate_limit_error", resets_at: 123,
+  });
+});
+
+test("synchronous abort and throw are both observed", async () => {
+  const controller = new AbortController();
+  await assert.rejects(withImageSignal(controller.signal, () => {
+    controller.abort();
+    throw new Error("after abort");
+  }), { name: "AbortError" });
+});
+
+test("cancelled waiter does not retry or discard shared OAuth rotation", async () => {
+  Object.assign(state.accounts[0], { accessToken: "old", refreshToken: "original", lastRefreshAt: new Date().toISOString() });
+  const client = new AbortController();
+  const joined = Promise.withResolvers();
+  const rotation = Promise.withResolvers();
+  const executor = getExecutor("codex");
+  const refresh = executor.refreshCredentials.bind(executor);
+  let waiters = 0;
+  vi.spyOn(executor, "refreshCredentials").mockImplementation((...args) => {
+    const pending = refresh(...args);
+    if (++waiters === 2) joined.resolve();
+    return pending;
+  });
+  const unauthorized = () => Response.json({ error: { message: "Expired" } }, { status: 401 });
+  state.replies.push(unauthorized, unauthorized, () => rotation.promise, native);
+  const cancelled = post({}, { signal: client.signal });
+  const survivor = post();
+  try {
+    await joined.promise;
+    client.abort();
+    assert.equal((await cancelled).status, 408);
+  } finally {
+    rotation.resolve(Response.json({ access_token: "fresh", refresh_token: "rotated", expires_in: 3600 }));
+  }
+  assert.equal((await survivor).status, 200);
+  assert.equal(state.calls.filter(({ body }) => body?.grant_type === "refresh_token").length, 1);
+  assert.deepEqual(state.calls.filter(({ headers }) => headers.authorization === "Bearer fresh").length, 1);
+  assert.equal(state.accounts[0].refreshToken, "rotated");
+});
+
+test("client cancellation does not retry and cancels a running stream", async () => {
+  const client = new AbortController();
+  let cancelled = false;
+  state.replies.push(() => new Response(new ReadableStream({ cancel() { cancelled = true; } })));
+  const response = await post({ model: "cx/gpt-6-sol-image" }, { stream: true, signal: client.signal });
+  client.abort();
+  assert.equal((await readEvent(response, "error")).code, "request_cancelled");
+  assert.ok(cancelled);
+  assert.equal(state.calls.length, 1);
+});
+
+test("non-Codex member can still return its normal response after Codex deadline", async () => {
+  const expire = deadline();
+  state.accounts.push({ id: "openai", provider: "openai" });
+  state.models = ["cx/gpt-image-2.5", "openai/gpt-image-1"];
+  state.replies.push(() => {
+    expire();
+    return native();
+  }, native);
+  const response = await post({ model: "image-combo" });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { created: 123, data, usage: upstreamUsage });
+  assert.equal(state.calls[1].signal, undefined);
+});

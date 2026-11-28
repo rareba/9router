@@ -36,7 +36,10 @@ export async function withImageSignal(signal, run) {
     signal.addEventListener("abort", abort, { once: true });
   });
   try {
-    return await Promise.race([run(), aborted]);
+    return await Promise.race([Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return run();
+    }), aborted]);
   } finally {
     signal.removeEventListener("abort", abort);
   }

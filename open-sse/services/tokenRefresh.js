@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { PROVIDERS } from "../config/providers.js";
 import { OAUTH_ENDPOINTS, REFRESH_LEAD_MS } from "../config/appConstants.js";
 import {
@@ -269,7 +270,12 @@ export async function refreshWithRetry(refreshFn, maxRetries = 3, log = null, si
     if (attempt > 0) {
       const delay = attempt * 1000;
       log?.debug?.("TOKEN_REFRESH", `Retry ${attempt}/${maxRetries} after ${delay}ms`);
-      await new Promise(r => setTimeout(r, delay));
+      try {
+        await sleep(delay, undefined, { signal });
+      } catch (error) {
+        if (signal?.aborted) return null;
+        throw error;
+      }
       if (signal?.aborted) return null;
     }
 

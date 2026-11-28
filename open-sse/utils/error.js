@@ -18,7 +18,8 @@ export function buildErrorBody(statusCode, message, details = null) {
       message: message || DEFAULT_ERROR_MESSAGES[statusCode] || "An error occurred",
       type: errorInfo.type,
       code: errorInfo.code,
-      ...details,
+      ...upstreamErrorDetails(details),
+      ...(Number.isFinite(details?.resets_at) && details.resets_at > 0 && { resets_at: details.resets_at }),
     }
   };
 }
@@ -65,9 +66,10 @@ export function upstreamErrorDetails(error) {
  * Parse upstream provider error response
  * @param {Response} response - Fetch response from provider
  * @param {object} [executor] - Optional executor with parseError() override for provider-specific parsing
+ * @param {object} [options] - Set quotaResetOnly to ignore non-quota executor overrides
  * @returns {Promise<{statusCode: number, message: string, resetsAtMs?: number, details: object}>}
  */
-export async function parseUpstreamError(response, executor = null) {
+export async function parseUpstreamError(response, executor = null, { quotaResetOnly = false } = {}) {
   let bodyText = "";
   try {
     bodyText = await response.text();
@@ -83,7 +85,7 @@ export async function parseUpstreamError(response, executor = null) {
   if (executor && typeof executor.parseError === "function") {
     try {
       const parsed = executor.parseError(response, bodyText);
-      if (parsed && typeof parsed === "object") {
+      if (parsed && typeof parsed === "object" && (!quotaResetOnly || Number.isSafeInteger(parsed.resetsAtMs))) {
         const msg = parsed.message || DEFAULT_ERROR_MESSAGES[response.status] || `Upstream error: ${response.status}`;
         return { statusCode: parsed.status || response.status, message: msg, resetsAtMs: parsed.resetsAtMs, details };
       }

@@ -21,6 +21,7 @@ function serializeRequestBody(requestBody) {
  * @param {object} options.credentials - Provider credentials
  * @param {object} [options.log] - Logger
  * @param {boolean} [options.streamToClient] - Pipe SSE to client (codex)
+ * @param {boolean} [options.waitForImage] - Delay SSE commit until a combo member returns an image
  * @param {boolean} [options.binaryOutput] - Return raw image bytes
  * @param {AbortSignal} [options.signal] - Shared image request deadline and cancellation
  * @param {function} [options.onCredentialsRefreshed]
@@ -34,6 +35,7 @@ export async function handleImageGenerationCore({
   credentials,
   log,
   streamToClient = false,
+  waitForImage = false,
   binaryOutput = false,
   signal,
   onCredentialsRefreshed,
@@ -142,8 +144,9 @@ export async function handleImageGenerationCore({
 
     if (newCredentials?.accessToken || newCredentials?.apiKey) {
       log?.info?.("TOKEN", `${provider.toUpperCase()} | refreshed for image generation`);
-      Object.assign(credentials, newCredentials);
       if (onCredentialsRefreshed) await onCredentialsRefreshed(newCredentials);
+      signal?.throwIfAborted();
+      Object.assign(credentials, newCredentials);
 
       try {
         const retryBody = await adapter.buildBody(model, body);
@@ -152,6 +155,7 @@ export async function handleImageGenerationCore({
         const response = await fetchImage(retryUrl, retryHeaders, retryBody);
         void providerResponse.body?.cancel().catch(() => {});
         providerResponse = response;
+        url = retryUrl;
         requestBody = retryBody;
         headers = retryHeaders;
       } catch {
@@ -163,43 +167,49 @@ export async function handleImageGenerationCore({
     }
   }
 
-  signal?.throwIfAborted();
-  // Adapter may rewrite a rejected request once, before the failure locks the account
-  if (!providerResponse.ok && adapter.buildFallbackBody) {
-    const errorText = await providerResponse.clone().text().catch(() => "");
-    signal?.throwIfAborted();
-    const fallbackBody = adapter.buildFallbackBody(requestBody, providerResponse.status, errorText);
-    if (fallbackBody) {
-      log?.warn?.("IMAGE", `${provider.toUpperCase()} | ${model} | retrying with fallback request`);
-      try {
-        const fallbackHeaders = adapter.buildHeaders(credentials, fallbackBody, model, body);
-        const response = await fetchImage(url, fallbackHeaders, fallbackBody);
-        void providerResponse.body?.cancel().catch(() => {});
-        providerResponse = response;
-        requestBody = fallbackBody;
-        headers = fallbackHeaders;
-      } catch {
-        signal?.throwIfAborted();
-        log?.warn?.("IMAGE", `${provider.toUpperCase()} | fallback request failed`);
-      }
-    }
-  }
-
-  signal?.throwIfAborted();
-  if (!providerResponse.ok) {
-    const quotaExecutor = provider === "codex" && providerResponse.status === HTTP_STATUS.RATE_LIMITED ? executor : null;
-    const { statusCode, message, resetsAtMs, details } = await parseUpstreamError(providerResponse, quotaExecutor);
+  const httpFailure = async (response, errorText) => {
+    const quotaExecutor = provider === "codex" && response.status === HTTP_STATUS.RATE_LIMITED ? executor : null;
+    const { statusCode, message, resetsAtMs, details } = await parseUpstreamError(response, quotaExecutor, { quotaResetOnly: true });
     signal?.throwIfAborted();
     const errMsg = formatProviderError(new Error(message), provider, model, statusCode);
     log?.debug?.("IMAGE", `Provider error: ${errMsg}`);
-    const errorDetails = adapter.errorDetails?.(details, message);
+    const errorDetails = adapter.errorDetails?.(details, errorText || message);
     const retryAfter = Number.isSafeInteger(resetsAtMs) ? Math.ceil((resetsAtMs - Date.now()) / 1000) : 0;
     const retryHeaders = retryAfter > 0
       ? { "Retry-After": String(retryAfter), "Access-Control-Expose-Headers": "Retry-After" }
       : null;
     if (retryHeaders && errorDetails) errorDetails.resets_at = resetsAtMs / 1000;
     return createErrorResult(statusCode, errMsg, retryHeaders ? resetsAtMs : undefined, retryHeaders, errorDetails);
+  };
+  signal?.throwIfAborted();
+  if (!providerResponse.ok) {
+    const errorText = adapter.buildFallbackBody && providerResponse.status === HTTP_STATUS.BAD_REQUEST
+      ? await providerResponse.clone().text().catch(() => "")
+      : undefined;
+    const failure = await httpFailure(providerResponse, errorText);
+    const fallbackBody = adapter.buildFallbackBody?.(requestBody, failure.status, errorText || failure.error, failure.details);
+    if (!fallbackBody) return failure;
+    log?.warn?.("IMAGE", `${provider.toUpperCase()} | ${model} | retrying with fallback request`);
+    try {
+      const fallbackHeaders = adapter.buildHeaders(credentials, fallbackBody, model, body);
+      providerResponse = await fetchImage(url, fallbackHeaders, fallbackBody);
+      headers = fallbackHeaders;
+      requestBody = fallbackBody;
+    } catch {
+      signal?.throwIfAborted();
+      log?.warn?.("IMAGE", `${provider.toUpperCase()} | fallback request failed`);
+      return failure;
+    }
+    if (!providerResponse.ok) return httpFailure(providerResponse);
   }
+
+  const onImageSuccess = async (image, operationSignal = signal) => {
+    operationSignal?.throwIfAborted();
+    if (onRequestSuccess) await onRequestSuccess();
+    operationSignal?.throwIfAborted();
+    if (provider === "codex" && image?.usage && onUsage) await onUsage(image.usage);
+    operationSignal?.throwIfAborted();
+  };
 
   // Parse provider response — adapter may override (codex SSE / async polling / binary)
   let parsed;
@@ -209,8 +219,8 @@ export async function handleImageGenerationCore({
         headers,
         log,
         streamToClient,
-        onRequestSuccess,
-        onUsage,
+        waitForImage,
+        onImageSuccess,
         signal,
         url,
         requestBody,
@@ -232,8 +242,6 @@ export async function handleImageGenerationCore({
   }
 
   signal?.throwIfAborted();
-  if (onRequestSuccess) await onRequestSuccess();
-  signal?.throwIfAborted();
 
   // Normalize → OpenAI-compatible shape
   const normalized = adapter.normalize(parsed, body.prompt);
@@ -253,6 +261,7 @@ export async function handleImageGenerationCore({
       const buf = Buffer.from(b64, "base64");
       const fmt = (body.output_format || "png").toLowerCase();
       const mime = fmt === "jpeg" || fmt === "jpg" ? "image/jpeg" : fmt === "webp" ? "image/webp" : "image/png";
+      await onImageSuccess(finalBody);
       return {
         success: true,
         response: new Response(buf, {
@@ -270,6 +279,7 @@ export async function handleImageGenerationCore({
     }
   }
 
+  await onImageSuccess(finalBody);
   return {
     success: true,
     response: new Response(JSON.stringify(finalBody), {

@@ -347,6 +347,7 @@ export function isZeroContentResponse(data) {
  * @param {boolean} [options.autoSwitch=true] - Capability auto-switching
  * @param {AbortSignal} [options.signal] - Propagate cancellation from a member instead of falling back
  * @param {boolean} [options.imageResponse=false] - Use image responses without chat content checks
+ * @param {Function} [options.waitForCooldown] - Wait on a member cooldown; may return a deadline failure
  * @param {string|null} [options.sessionId=null] - Client session identifier for prompt cache retention
  * @param {string} [options.smartPolicy="smart"] - Policy: "smart" (adaptive ≥80%), "strict" (lock 1st model), "per-turn", or "custom"
  * @param {boolean} [options.sessionSticky=true] - Keep chosen model across session requests to retain prompt cache
@@ -370,6 +371,7 @@ export async function handleComboChat({
   resolveSmartChoice = null,
   signal,
   imageResponse = false,
+  waitForCooldown,
 }) {
   let rotatedModels = models;
   let activeStickyModel = null;
@@ -473,13 +475,16 @@ export async function handleComboChat({
   let lastStatus = null;
   let requestScopedResult = null;
   let firstFailure = null;
+  let earliestImageRetry = null;
 
   for (let i = 0; i < rotatedModels.length; i++) {
+    signal?.throwIfAborted();
     const modelStr = rotatedModels[i];
     log.info("COMBO", `Trying model ${i + 1}/${rotatedModels.length}: ${modelStr}`);
 
     try {
       const result = await handleSingleModel(body, modelStr);
+      signal?.throwIfAborted();
       if (imageResponse && result.ok) return result;
       
       // Success (2xx). A 2xx is necessary but NOT sufficient: Gemini aborts (e.g.
@@ -607,6 +612,7 @@ export async function handleComboChat({
       }
 
       if (imageResponse) firstFailure ||= result;
+      let cooldownFailure;
 
       // For transient errors (503/502/504), wait for cooldown before falling through
       // so a briefly-overloaded provider gets a chance to recover rather than being
@@ -614,7 +620,20 @@ export async function handleComboChat({
       if (cooldownMs && cooldownMs > 0 && cooldownMs <= 5000 &&
           (result.status === 503 || result.status === 502 || result.status === 504)) {
         log.info("COMBO", `Model ${modelStr} transient ${result.status}, waiting ${cooldownMs}ms before next`);
-        await delay(cooldownMs, undefined, { signal: provider === "codex" ? signal : undefined });
+        if (waitForCooldown) {
+          cooldownFailure = await waitForCooldown(cooldownMs);
+          if (cooldownFailure && firstFailure === result) firstFailure = cooldownFailure;
+        } else {
+          await delay(cooldownMs, undefined, { signal });
+        }
+      }
+
+      if (imageResponse && !cooldownFailure) {
+        const retry = result.headers.get("Retry-After");
+        const at = /^\d+$/.test(retry ?? "") ? Date.now() + Number(retry) * 1000 : Date.parse(retry);
+        if (Number.isFinite(at) && (!earliestImageRetry || at < earliestImageRetry.at)) {
+          earliestImageRetry = { at, result };
+        }
       }
 
       // Fallback to next model
@@ -638,6 +657,8 @@ export async function handleComboChat({
   // synthesized one reaches the client as a 200 carrying an error object, which
   // reads as an empty success, and it buries the member that named the real cause.
   // This is also what the caller saw before combos advanced on these errors.
+  signal?.throwIfAborted();
+  if (earliestImageRetry) return earliestImageRetry.result;
   if (requestScopedResult) {
     log.warn("COMBO", `No model served the request; returning the first request-scoped failure (${requestScopedResult.status})`);
     return requestScopedResult;

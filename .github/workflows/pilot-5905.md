@@ -22,6 +22,7 @@ engine:
 network:
   allowed:
     - defaults
+    - node
     - host.docker.internal
 tools:
   bash: [":*"]

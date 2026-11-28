@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { Readable } from "stream";
 import {
   MEMORY_CONFIG,
@@ -371,6 +372,48 @@ async function getDispatcher(proxyUrl, insecure = false, forceFreshSocket = fals
   }
 
   return proxyDispatchers.get(key);
+}
+
+// Use only DNS records already validated by the caller. Do not use the shared
+// agents, DNS bypass, automatic redirects, or insecure TLS fallback here.
+export async function fetchPinned(url, addresses, signal) {
+  const { Agent, ProxyAgent } = await import("undici");
+  signal.throwIfAborted();
+  const proxyUrl = normalizeProxyUrl(getEnvProxyUrl(url));
+  const tls = { ecdhCurve: TLS_ECDH_CURVE, rejectUnauthorized: true };
+  const { address, family } = addresses[0];
+  let target = url;
+  let headers;
+  let dispatcher;
+  if (proxyUrl) {
+    // ponytail: Pin HTTP(S) CONNECT only; add other transports after verifying their pinning.
+    if (!/^https?:$/.test(new URL(proxyUrl).protocol)) throw new Error("Unsupported proxy for pinned fetch");
+    // The proxy dials the IP; the origin still gets its own Host and TLS identity.
+    const ip = family === 6 ? `[${address}]` : address;
+    const port = url.port ? `:${url.port}` : "";
+    target = new URL(`${url.protocol}//${ip}${port}${url.pathname}${url.search}`);
+    headers = { host: url.host };
+    dispatcher = new ProxyAgent({
+      uri: proxyUrl,
+      proxyTunnel: true,
+      proxyTls: { rejectUnauthorized: true },
+      requestTls: { ...tls, servername: isIP(url.hostname.replace(/^\[|\]$/g, "")) ? undefined : url.hostname },
+    });
+  } else {
+    dispatcher = new Agent({
+      connect: {
+        ...EYEBALLS_CONNECT,
+        ...tls,
+        lookup: (_host, { all }, done) => all ? done(null, addresses) : done(null, address, family),
+      },
+    });
+  }
+  try {
+    return await rawFetch(target, { signal, headers, redirect: "manual", dispatcher });
+  } finally {
+    // close() drains in-flight responses; the caller bounds and cancels reads.
+    void dispatcher.close().catch(() => {});
+  }
 }
 
 function isBodyReplaySafe(body) {

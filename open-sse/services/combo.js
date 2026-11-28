@@ -570,12 +570,10 @@ export async function handleComboChat({
       const receivedAt = imageResponse ? Date.now() : 0;
       let errorText = result.statusText || "";
       let retryAfter = null;
-      let resetsAt;
       try {
         const errorBody = await result.clone().json();
         errorText = errorBody?.error?.message || errorBody?.error || errorBody?.message || errorText;
         retryAfter = errorBody?.retryAfter || null;
-        resetsAt = errorBody?.error?.resets_at;
       } catch {
         // Ignore JSON parse errors
       }
@@ -634,9 +632,8 @@ export async function handleComboChat({
       if (imageResponse && !cooldownFailure) {
         const retry = result.headers.get("Retry-After");
         const relative = /^\d+$/.test(retry ?? "");
-        const at = relative
-          ? (Number.isFinite(resetsAt) && resetsAt > 0 ? resetsAt * 1000 : receivedAt + Number(retry) * 1000)
-          : Date.parse(retry);
+        // Retry-After describes router availability; the upstream reset may be later.
+        const at = relative ? receivedAt + Number(retry) * 1000 : Date.parse(retry);
         if (Number.isFinite(at) && (!earliestImageRetry || at < earliestImageRetry.at)) {
           earliestImageRetry = { at, result, relative };
         }

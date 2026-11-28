@@ -154,7 +154,9 @@ async function handleSingleModelImage(body, { provider, model }, { wantsStream, 
 
   while (true) {
     signal?.throwIfAborted();
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { preferredConnectionId, imageQuota });
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
+      preferredConnectionId, imageQuota, canUseCredentials: adapter?.canUseCredentials,
+    });
     signal?.throwIfAborted();
 
     if (!credentials || credentials.allRateLimited) {

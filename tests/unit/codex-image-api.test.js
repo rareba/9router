@@ -20,7 +20,7 @@ vi.mock("@/models", () => ({ getProxyPoolById: async () => null }));
 vi.mock("@/lib/db/repos/apiKeysRepo.js", () => ({ getApiKeyByKey: async () => null }));
 vi.mock("@/lib/db/repos/combosRepo.js", () => ({ getCombos: async () => [] }));
 vi.mock("@/lib/usageDb.js", () => ({ saveRequestUsage: async ({ tokens }) => state.usage.push(tokens) }));
-vi.mock("open-sse/translator/concerns/image.js", () => ({ fetchImageAsBase64: () => assert.fail("Unexpected image preprocessing") }));
+vi.mock("open-sse/translator/concerns/image.js", () => ({ fetchImageAsBase64: (...args) => state.download(...args) }));
 vi.mock("open-sse/executors/index.js", async () => {
   const { CodexExecutor } = await import("../../open-sse/executors/codex.js");
   const codex = new CodexExecutor();
@@ -66,6 +66,7 @@ afterEach(() => {
 
 beforeEach(() => {
   Object.assign(state, { accounts: [account("a")], models: [], aliases: {}, replies: [], calls: [], updates: [], usage: [] });
+  state.download = () => assert.fail("Unexpected image download");
   vi.stubGlobal("fetch", async (target, init) => {
     state.calls.push({ target, ...init, body: typeof init?.body === "string" ? JSON.parse(init.body) : init?.body });
     assert.ok(state.replies.length, `unexpected upstream call: ${target}`);
@@ -161,8 +162,8 @@ test("response.failed machine fields survive both JSON and SSE", async () => {
   const response = await post(body);
   assert.equal(response.status, 502);
   const { message, ...fields } = (await response.json()).error;
-  assert.match(message, /Invalid image/);
-  assert.deepEqual({ ...fields, message: error.message }, error);
+  assert.doesNotMatch(message, /Invalid image/);
+  assert.deepEqual(fields, { type: error.type, code: error.code, param: error.param });
 });
 
 function deadline() {
@@ -254,19 +255,17 @@ test("deadline aborts a stalled URL-backed binary download without recording usa
   const started = deferred();
   let cancelled = false;
   const url = "https://example.invalid/image.png";
-  state.replies.push(
-    () => Response.json({ data: [{ url }], usage: upstreamUsage }),
-    ({ signal }) => new Promise((_, reject) => {
-      signal.addEventListener("abort", () => { cancelled = true; reject(signal.reason); }, { once: true });
-      started.resolve();
-    }),
-  );
+  state.replies.push(() => Response.json({ data: [{ url }], usage: upstreamUsage }));
+  state.download = (target, { signal }) => new Promise((resolve) => {
+    assert.equal(target, url);
+    signal.addEventListener("abort", () => { cancelled = true; resolve(null); }, { once: true });
+    started.resolve();
+  });
   const pending = post({}, { binary: true });
   await started.promise;
   expire();
   assert.equal((await pending).status, 504);
-  assert.equal(state.calls[1].target, url);
-  assert.equal(state.calls[1].body, undefined);
+  assert.equal(state.calls.length, 1);
   assert.ok(cancelled);
   assert.deepEqual(state.usage, []);
 });
@@ -329,15 +328,105 @@ test("structured quota codes outrank unsupported-model wording; generic 404 stil
   assert.deepEqual(state.calls.map(({ headers }) => headers["chatgpt-account-id"]), ["a", "b", "c"]);
 });
 
-test("ordinary 429 keeps a normalized message and filters machine fields", async () => {
-  const message = "Slow down";
+test("account locks never persist or replay an upstream message", async () => {
+  vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
+  const message = "upstream-only test marker";
   state.replies.push(() => Response.json({ error: { message, code: "rate_limit_exceeded" } }, { status: 429 }));
-  const error = (await (await post()).json()).error;
-  assert.match(error.message, /Slow down/);
-  assert.doesNotMatch(error.message, /\{"error"/);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await post();
+    assert.equal(response.status, 429);
+    const { error } = await response.json();
+    assert.equal(error.code, "rate_limit_exceeded");
+    assert.match(error.message, /Rate limit exceeded/);
+    assert.doesNotMatch(error.message, /upstream-only test marker/);
+  }
+  assert.equal(state.calls.length, 1);
+  const stored = state.accounts[0];
+  assert.equal(stored.lastError, "Rate limit exceeded");
+  assert.equal(stored["error_modelLock_gpt-image-2.5"].message, stored.lastError);
   assert.deepEqual(buildErrorBody(429, message, { code: "limited", message: "untrusted", extra: "ignore", resets_at: 123 }).error, {
     message, code: "limited", type: "rate_limit_error", resets_at: 123,
   });
+});
+
+for (const [modelSeconds, accountSeconds, code] of [[-10, 90, "account_limit"], [30, 90, "account_limit"], [90, 30, "model_limit"]]) {
+  test(`uses the blocking lock (model ${modelSeconds}s, account ${accountSeconds}s)`, async () => {
+    const now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const connection = state.accounts[0];
+    for (const [key, seconds, lockCode] of [["modelLock_gpt-image-2.5", modelSeconds, "model_limit"], ["modelLock___all", accountSeconds, "account_limit"]]) {
+      const until = new Date(now + seconds * 1000).toISOString();
+      connection[key] = until;
+      connection[`error_${key}`] = { until, status: 429, details: { code: lockCode } };
+    }
+    const response = await post();
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get("Retry-After"), "90");
+    assert.equal((await response.json()).error.code, code);
+    assert.equal(state.calls.length, 0);
+  });
+}
+
+test("a lock without matching error metadata returns 503, not another model's 401", async () => {
+  const now = 1_700_000_000_000;
+  vi.spyOn(Date, "now").mockReturnValue(now);
+  const connection = state.accounts[0];
+  Object.assign(connection, {
+    "modelLock_gpt-image-2.5": new Date(now + 45_000).toISOString(),
+    "modelLock_gpt-6-sol-image": new Date(now + 120_000).toISOString(),
+    errorCode: 401,
+    lastError: "different model authentication error",
+  });
+  for (const stale of [false, true]) {
+    if (stale) connection["error_modelLock_gpt-image-2.5"] = { until: new Date(now - 1000).toISOString(), status: 401 };
+    const response = await post();
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get("Retry-After"), "45");
+    const { error } = await response.json();
+    assert.equal(error.code, "service_unavailable");
+    assert.doesNotMatch(error.message, /different model authentication error/);
+  }
+  assert.equal(state.calls.length, 0);
+});
+
+test("retry timing ignores a locked Free account but includes an attempted paid account", async () => {
+  let now = 1_700_000_000_000;
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  const free = account("free");
+  free.providerSpecificData.chatgptPlanType = "free";
+  free["modelLock_gpt-image-2.5"] = new Date(now + 5000).toISOString();
+  state.accounts[0].providerSpecificData.chatgptPlanType = "plus";
+  state.accounts.unshift(free);
+  state.replies.push(() => Response.json({ error: { type: "usage_limit_reached", resets_in_seconds: 73 } }, { status: 429 }));
+  const response = await post();
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get("Retry-After"), "73");
+  assert.deepEqual(state.calls.map(({ headers }) => headers["chatgpt-account-id"]), ["a"]);
+
+  now += 73_000;
+  state.replies.push(native);
+  assert.equal((await post()).status, 200);
+  assert.deepEqual(state.calls.map(({ headers }) => headers["chatgpt-account-id"]), ["a", "a"]);
+});
+
+test("capped locks keep provider resets; combo ranking and Retry-After use local expiry", async () => {
+  const start = 1_700_000_000_000;
+  let now = start;
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  state.models = ["cx/gpt-image-2.5", "cx/gpt-6-sol-image"];
+  const upstreamReset = start / 1000 + 5 * 3600;
+  const limited = (resets_at) => Response.json({ error: { type: "usage_limit_reached", message: "Quota exhausted", resets_at } }, { status: 429 });
+  state.replies.push(() => limited(upstreamReset), () => {
+    now += 60_000;
+    return limited(start / 1000 + 3600);
+  });
+  for (const model of ["image-combo", "cx/gpt-image-2.5"]) {
+    const response = await post({ model });
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get("Retry-After"), "1740");
+    assert.equal((await response.json()).error.resets_at, upstreamReset);
+  }
+  assert.equal(state.calls.length, 2);
 });
 
 test("synchronous abort and throw are both observed", async () => {

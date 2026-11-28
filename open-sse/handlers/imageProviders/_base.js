@@ -1,4 +1,7 @@
 // Shared helpers for image provider adapters
+import { fetchImageAsBase64 } from "../../translator/concerns/image.js";
+
+export { withImageSignal } from "../../utils/withImageSignal.js";
 
 export const POLL_INTERVAL_MS = 1500;
 export const POLL_TIMEOUT_MS = 120000;
@@ -18,31 +21,11 @@ export function sizeToAspectRatio(size) {
   return map[size] || "1:1";
 }
 
-// Fetch URL → base64 (for providers returning image URLs)
 export async function urlToBase64(url, signal) {
-  const res = await (signal ? fetch(url, { signal }) : fetch(url));
-  if (!res.ok) throw new Error(`Failed to fetch image: ${res.status}`);
-  const buf = await res.arrayBuffer();
-  return Buffer.from(buf).toString("base64");
-}
-
-// ponytail: Bound the caller; shared refresh work must finish to persist rotated tokens.
-export async function withImageSignal(signal, run) {
-  if (!signal) return run();
-  signal.throwIfAborted();
-  let abort;
-  const aborted = new Promise((_, reject) => {
-    abort = () => reject(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
-  });
-  try {
-    return await Promise.race([Promise.resolve().then(() => {
-      signal.throwIfAborted();
-      return run();
-    }), aborted]);
-  } finally {
-    signal.removeEventListener("abort", abort);
-  }
+  const image = await fetchImageAsBase64(url, { signal, followRedirects: true });
+  signal?.throwIfAborted();
+  if (!image) throw new Error("Failed to fetch a public image");
+  return image.url.slice(image.url.indexOf(",") + 1);
 }
 
 export function nowSec() {

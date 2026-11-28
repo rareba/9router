@@ -117,6 +117,9 @@ describe("DB SQLite layer — public API parity", () => {
       rateLimitedUntil: "2099-01-01T00:00:00.000Z",
       modelLock_modelA: "2099-01-01T00:00:00.000Z",
       modelLock_modelB: "2099-01-01T00:00:00.000Z",
+      error_modelLock_modelA: { until: "2099-01-01T00:00:00.000Z", status: 429 },
+      modelLock_old: null,
+      error_modelLock_old: { until: "2000-01-01T00:00:00.000Z", status: 429 },
     });
 
     await sqliteDb.updateProviderConnection(c.id, { testStatus: "active" });
@@ -131,6 +134,8 @@ describe("DB SQLite layer — public API parity", () => {
       rateLimitedUntil: null,
       modelLock_modelA: null,
       modelLock_modelB: null,
+      error_modelLock_modelA: null,
+      error_modelLock_old: null,
     });
   });
 

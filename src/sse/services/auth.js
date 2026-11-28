@@ -1,7 +1,9 @@
 import { getProviderConnections, validateApiKey, updateProviderConnection, getSettings, getProxyPools } from "@/lib/localDb";
 import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/connectionProxy";
-import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil } from "open-sse/services/accountFallback.js";
-import { MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
+import { formatRetryAfter, checkFallbackError, getActiveModelLockKey, buildModelLockUpdate } from "open-sse/services/accountFallback.js";
+import { isQuotaError, upstreamErrorDetails } from "open-sse/utils/error.js";
+import { DEFAULT_ERROR_MESSAGES, MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
+import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
 import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
 import * as log from "../utils/logger.js";
@@ -10,6 +12,8 @@ import * as log from "../utils/logger.js";
 let selectionMutex = Promise.resolve();
 
 const GITHUB_MONTHLY_USAGE_LIMIT = "you've reached your additional usage limit for your plan";
+const lockErrorKey = (key) => `error_${key}`;
+const lockErrorMessage = (status) => DEFAULT_ERROR_MESSAGES[Number(status)] || "Provider error";
 
 function githubMonthlyResetMs(status, errorText, provider) {
   if (resolveProviderId(provider) !== "github" || Number(status) !== 402) return null;
@@ -30,6 +34,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
   const excludeSet = excludeConnectionIds instanceof Set
     ? excludeConnectionIds
     : (excludeConnectionIds ? new Set([excludeConnectionIds]) : new Set());
+  const signal = options?.signal;
   const preferredConnectionId = options?.preferredConnectionId || null;
   const requestedModel = options?.requestedModel || model;
   // Acquire mutex to prevent race conditions
@@ -39,6 +44,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
 
   try {
     await currentMutex;
+    signal?.throwIfAborted();
 
     // Resolve alias to provider ID (e.g., "kc" -> "kilocode")
     const providerId = resolveProviderId(provider);
@@ -83,12 +89,18 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     const isAntigravity = providerId === "antigravity";
     const antigravityQuotaCache = isAntigravity && model ? getAntigravityQuotaCache() : null;
 
+    const supportsModel = (c) => {
+      const enabled = c.providerSpecificData?.enabledModels;
+      return providerId !== "codex" || !Array.isArray(enabled) || !enabled.length || !requestedModel || enabled.includes(requestedModel);
+    };
+
+    const now = Date.now();
+    const lockKey = (c) => getActiveModelLockKey(c, model, now);
+    const expiry = (c) => c[lockKey(c)] || null;
+
     // Filter out model-locked, excluded, and Antigravity quota-exhausted connections.
     const availableConnections = connections.filter(c => {
-      if (excludeSet.has(c.id)) return false;
-      if (isModelLockActive(c, model)) return false;
-      const enabled = c.providerSpecificData?.enabledModels;
-      if (providerId === "codex" && Array.isArray(enabled) && enabled.length && requestedModel && !enabled.includes(requestedModel)) return false;
+      if (excludeSet.has(c.id) || lockKey(c) || !supportsModel(c)) return false;
       // Antigravity: skip if live quota exhausted for this model
       if (isAntigravity && model && antigravityQuotaCache) {
         const connQuotas = antigravityQuotaCache.get(c.id);
@@ -105,17 +117,19 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     log.debug("AUTH", `${provider} | available: ${availableConnections.length}/${connections.length}`);
     connections.forEach(c => {
       const excluded = excludeSet.has(c.id);
-      const locked = isModelLockActive(c, model);
-      if (excluded || locked) {
-        const lockUntil = getEarliestModelLockUntil(c);
-        log.debug("AUTH", `  → ${c.id?.slice(0, 8)} | ${excluded ? "excluded" : ""} ${locked ? `modelLocked(${model}) until ${lockUntil}` : ""}`);
+      const lockUntil = expiry(c);
+      if (excluded || lockUntil) {
+        log.debug("AUTH", `  → ${c.id?.slice(0, 8)} | ${excluded ? "excluded" : ""} ${lockUntil ? `modelLocked(${model}) until ${lockUntil}` : ""}`);
       }
     });
 
     if (availableConnections.length === 0) {
-      // Find earliest persistent lock or lazy Antigravity quota-cache reset for retry timing.
-      const lockedConns = connections.filter(c => isModelLockActive(c, model));
-      const expiries = lockedConns.map(c => getEarliestModelLockUntil(c)).filter(Boolean);
+      // Report when a subsequent request can retry, including accounts just attempted.
+      const imageQuota = providerId === "codex" && options?.imageQuota;
+      const lockedConns = connections.filter(c => lockKey(c) && (
+        !imageQuota || (supportsModel(c) && (options.canUseCredentials?.(c) ?? true))
+      ));
+      const expiries = lockedConns.map(expiry);
       if (isAntigravity && model && antigravityQuotaCache) {
         connections.forEach((c) => {
           const connQuotas = antigravityQuotaCache.get(c.id);
@@ -124,16 +138,22 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
           if (resetAt && new Date(resetAt).getTime() > Date.now()) expiries.push(resetAt);
         });
       }
-      const earliest = expiries.sort()[0] || null;
+      const earliest = expiries.sort((a, b) => Date.parse(a) - Date.parse(b))[0];
       if (earliest) {
-        const earliestConn = lockedConns[0];
-        log.warn("AUTH", `${provider} | all ${connections.length} accounts locked for ${model || "all"} (${formatRetryAfter(earliest)}) | lastError=${earliestConn?.lastError?.slice(0, 50)}`);
+        const earliestConn = imageQuota ? lockedConns.find(c => expiry(c) === earliest) : lockedConns[0];
+        const savedError = imageQuota && earliestConn?.[lockErrorKey(lockKey(earliestConn))];
+        const status = savedError?.status;
+        const failure = savedError?.until === earliest && Number.isInteger(status) && status >= 400 && status <= 599 ? savedError : null;
+        const lastErrorCode = imageQuota ? failure?.status ?? HTTP_STATUS.SERVICE_UNAVAILABLE : earliestConn?.errorCode || null;
+        const lastError = imageQuota ? lockErrorMessage(lastErrorCode) : earliestConn?.lastError || null;
+        log.warn("AUTH", `${provider} | all ${connections.length} accounts locked for ${model || "all"} (${formatRetryAfter(earliest)}) | lastError=${lastError?.slice(0, 50)}`);
         return {
           allRateLimited: true,
           retryAfter: earliest,
           retryAfterHuman: formatRetryAfter(earliest),
-          lastError: earliestConn?.lastError || null,
-          lastErrorCode: earliestConn?.errorCode || null
+          lastError,
+          lastErrorCode,
+          ...(failure && { lastErrorDetails: failure.details }),
         };
       }
       log.warn("AUTH", `${provider} | all ${connections.length} accounts unavailable`);
@@ -141,6 +161,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     }
 
     const settings = await getSettings();
+    signal?.throwIfAborted();
     // Per-provider strategy overrides global setting
     const providerOverride = (settings.providerStrategies || {})[providerId] || {};
     const strategy = providerOverride.fallbackStrategy || settings.fallbackStrategy || "fill-first";
@@ -242,9 +263,11 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
  * @param {string} errorText
  * @param {string|null} provider
  * @param {string|null} model - The specific model that triggered the error
+ * @param {number|null} resetsAtMs - Provider-reported epoch milliseconds
+ * @param {object|null} details - Optional machine fields to return with the persisted lock
  * @returns {{ shouldFallback: boolean, cooldownMs: number }}
  */
-export async function markAccountUnavailable(connectionId, status, errorText, provider = null, model = null, resetsAtMs = null) {
+export async function markAccountUnavailable(connectionId, status, errorText, provider = null, model = null, resetsAtMs = null, details = null) {
   if (!connectionId || connectionId === "noauth") return { shouldFallback: false, cooldownMs: 0 };
   const connections = await getProviderConnections({ provider });
   const conn = connections.find(c => c.id === connectionId);
@@ -267,15 +290,27 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
       : Math.min(resetsAtMs - Date.now(), MAX_RATE_LIMIT_COOLDOWN_MS);
     newBackoffLevel = 0;
   } else {
-    ({ shouldFallback, cooldownMs, newBackoffLevel } = checkFallbackError(status, errorText, backoffLevel, resolveProviderId(provider)));
+    const providerId = resolveProviderId(provider);
+    const quota = isQuotaError(details);
+    const missingModel = providerId === "codex" && status === HTTP_STATUS.BAD_REQUEST && details?.code === "model_not_found";
+    const classifiedStatus = quota ? HTTP_STATUS.RATE_LIMITED : missingModel ? HTTP_STATUS.NOT_FOUND : status;
+    ({ shouldFallback, cooldownMs, newBackoffLevel } = checkFallbackError(classifiedStatus, quota || missingModel ? "" : errorText, backoffLevel, providerId));
   }
   if (!shouldFallback) return { shouldFallback: false, cooldownMs: 0 };
 
-  const reason = typeof errorText === "string" ? errorText.slice(0, 200) : "Provider error";
+  const reason = lockErrorMessage(status);
   const lockUpdate = buildModelLockUpdate(githubResetAtMs ? null : model, cooldownMs);
+  const lockKey = Object.keys(lockUpdate)[0];
+  const errorKey = lockErrorKey(lockKey);
+  const until = lockUpdate[lockKey];
+  const fields = upstreamErrorDetails(details);
+  if (Number.isFinite(details?.resets_at) && details.resets_at > 0) fields.resets_at = details.resets_at;
 
   await updateProviderConnection(connectionId, {
     ...lockUpdate,
+    ...((details || conn?.[errorKey]) && {
+      [errorKey]: details ? { until, message: reason, status, details: fields } : null,
+    }),
     testStatus: "unavailable",
     lastError: reason,
     errorCode: status,
@@ -283,7 +318,6 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
     backoffLevel: newBackoffLevel ?? backoffLevel
   });
 
-  const lockKey = Object.keys(lockUpdate)[0];
   const connName = conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8);
   log.warn("AUTH", `${connName} locked ${lockKey} for ${Math.round(cooldownMs / 1000)}s [${status}]`);
 
@@ -316,7 +350,7 @@ export async function clearAccountError(connectionId, currentConnection, model =
     if (model && k === `modelLock_${model}`) return true; // succeeded model
     if (model && k === "modelLock___all") return true;    // account-level lock
     const expiry = conn[k];
-    return expiry && new Date(expiry).getTime() <= now;   // expired
+    return expiry ? Date.parse(expiry) <= now : Boolean(conn[lockErrorKey(k)]);
   });
 
   if (keysToClear.length === 0 && conn.testStatus !== "unavailable" && !conn.lastError) return;
@@ -329,6 +363,9 @@ export async function clearAccountError(connectionId, currentConnection, model =
   });
 
   const clearObj = Object.fromEntries(keysToClear.map(k => [k, null]));
+  for (const key of keysToClear) {
+    if (conn[lockErrorKey(key)]) clearObj[lockErrorKey(key)] = null;
+  }
 
   // Only reset error state if no active locks remain
   if (remainingActiveLocks.length === 0) {

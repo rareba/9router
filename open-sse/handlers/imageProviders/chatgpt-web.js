@@ -11,7 +11,7 @@ export default {
   buildHeaders: () => ({}),
   buildBody: () => ({}),
 
-  async executeViaExecutor(model, body, credentials, log) {
+  async executeViaExecutor(model, body, credentials, log, signal) {
     const executor = getExecutor("chatgpt-web");
     if (!executor) throw new Error("ChatGPT Web executor not found");
 
@@ -20,6 +20,7 @@ export default {
       n: Math.max(1, Math.min(4, Number(body.n) || 1)),
       size: body.size,
       credentials,
+      signal,
       log,
     });
 

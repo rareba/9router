@@ -33,6 +33,7 @@ export function checkFallbackError(status, errorText, backoffLevel = 0, provider
 
   for (const rule of ERROR_RULES) {
     if (rule.provider && rule.provider !== provider) continue;
+    if (rule.status && rule.status !== status) continue;
     // Text-based rule: match substring in error message
     if (rule.text && lowerError && lowerError.includes(rule.text)) {
       if (rule.backoff) {
@@ -47,7 +48,7 @@ export function checkFallbackError(status, errorText, backoffLevel = 0, provider
     }
 
     // Status-based rule: match HTTP status code
-    if (rule.status && rule.status === status) {
+    if (!rule.text && rule.status) {
       if (rule.backoff) {
         const newLevel = Math.min(backoffLevel + 1, BACKOFF_CONFIG.maxLevel);
         return { shouldFallback: true, cooldownMs: getQuotaCooldown(newLevel), newBackoffLevel: newLevel };
@@ -138,15 +139,17 @@ export function getModelLockKey(model) {
   return model ? `${MODEL_LOCK_PREFIX}${model}` : MODEL_LOCK_ALL;
 }
 
-/**
- * Check if a model lock on a connection is still active.
- * Reads flat field `modelLock_${model}` (or `modelLock___all` when model=null).
- */
-export function isModelLockActive(connection, model) {
+/** Return the active lock whose expiry actually unblocks this model. */
+export function getActiveModelLockKey(connection, model, now = Date.now()) {
   const key = getModelLockKey(model);
-  const expiry = connection[key] || connection[MODEL_LOCK_ALL];
-  if (!expiry) return false;
-  return new Date(expiry).getTime() > Date.now();
+  const modelUntil = Date.parse(connection[key]) || 0;
+  const accountUntil = Date.parse(connection[MODEL_LOCK_ALL]) || 0;
+  if (accountUntil > now && accountUntil > modelUntil) return MODEL_LOCK_ALL;
+  return modelUntil > now ? key : null;
+}
+
+export function isModelLockActive(connection, model) {
+  return getActiveModelLockKey(connection, model) !== null;
 }
 
 /**

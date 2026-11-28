@@ -13,39 +13,36 @@ export function parseDataUri(url) {
 }
 
 import { lookup } from "node:dns/promises";
-import { Agent } from "undici";
-import { MAX_IMAGE_BYTES, FETCH_TIMEOUT_MS, IMAGE_SIGNATURES, BLOCKED_HOSTS } from "../../config/mediaConfig.js";
+import { BlockList, isIP } from "node:net";
+import { MAX_IMAGE_BYTES, MAX_IMAGE_REDIRECTS, FETCH_TIMEOUT_MS, IMAGE_SIGNATURES, BLOCKED_HOSTS, NON_PUBLIC_IMAGE_SUBNETS } from "../../config/mediaConfig.js";
+import { fetchPinned } from "../../utils/proxyFetch.js";
+import { withImageSignal } from "../../utils/withImageSignal.js";
 
-// True if an IPv4/IPv6 address is private/reserved (SSRF target).
-function isPrivateIp(ip) {
-  if (!ip) return true;
-  // IPv6 loopback / unique-local / link-local
-  if (ip === "::1" || ip.startsWith("fc") || ip.startsWith("fd") || ip.startsWith("fe80")) return true;
-  // IPv4-mapped IPv6 (::ffff:a.b.c.d) -> extract tail
-  const v4 = ip.includes(".") ? ip.split(":").pop() : ip;
-  const parts = v4.split(".").map((n) => Number.parseInt(n, 10));
-  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return ip.includes(":") ? false : true;
-  const [a, b] = parts;
-  if (a === 10 || a === 127 || a === 0) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 169 && b === 254) return true; // link-local + cloud metadata
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-  return false;
-}
-
-// Resolve host once and return only public IPs (SSRF guard).
-// Rejects if any resolved record is private/reserved (defeats multi-A tricks).
-async function resolvePinnedIps(hostname) {
-  if (!hostname || BLOCKED_HOSTS.has(hostname.toLowerCase())) return null;
-  try {
-    const records = await lookup(hostname, { all: true });
-    if (!records.length || records.some((r) => isPrivateIp(r.address))) return null;
-    return records;
-  } catch {
-    return null;
+const blocked = new BlockList();
+for (const [family, ranges] of Object.entries(NON_PUBLIC_IMAGE_SUBNETS)) {
+  for (const range of ranges) {
+    const [address, prefix] = range.split("/");
+    blocked.addSubnet(address, Number(prefix), family);
   }
 }
+const globalV6 = new BlockList();
+globalV6.addSubnet("2000::", 3, "ipv6");
+
+function isPublicIp({ address, family }) {
+  if (isIP(address) !== family) return false;
+  if (family === 4) return !blocked.check(address, "ipv4");
+  return family === 6 && globalV6.check(address, "ipv6") && !blocked.check(address, "ipv6");
+}
+
+async function resolvePinnedIps(hostname) {
+  if (BLOCKED_HOSTS.has(hostname.replace(/\.$/, ""))) return null;
+  const address = hostname.replace(/^\[|\]$/g, "");
+  const family = isIP(address);
+  const records = family ? [{ address, family }] : await lookup(hostname, { all: true });
+  return records.length && records.every(isPublicIp) ? records : null;
+}
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 // Verify buffer magic bytes match a known image signature; return its mime or null.
 function detectImageMime(buf) {
@@ -70,55 +67,49 @@ function detectImageMime(buf) {
  * Returns null on any failure or rejection.
  *
  * @param {string} imageUrl - HTTP(S) URL of the image
- * @param {object} options - { signal, timeoutMs, maxBytes }
+ * @param {object} options - { signal, timeoutMs, maxBytes, followRedirects }
  * @returns {Promise<{url: string, mimeType: string}|null>}
  */
 export async function fetchImageAsBase64(imageUrl, options = {}) {
-  const { signal, timeoutMs = FETCH_TIMEOUT_MS, maxBytes = MAX_IMAGE_BYTES } = options;
-  if (!imageUrl || (!imageUrl.startsWith("http://") && !imageUrl.startsWith("https://"))) {
-    return null;
-  }
-
-  let url;
-  try { url = new URL(imageUrl); } catch { return null; }
-  const pinnedIps = await resolvePinnedIps(url.hostname);
-  if (!pinnedIps) return null;
-
-  const controller = new AbortController();
-  const timeout = signal ? null : setTimeout(() => controller.abort(), timeoutMs);
-  const fetchSignal = signal || controller.signal;
-
-  // Pin connect to the validated IP so no second DNS resolution can rebind (TOCTOU fix).
-  const dispatcher = new Agent({
-    connect: { lookup: (_h, _o, cb) => cb(null, [{ address: pinnedIps[0].address, family: pinnedIps[0].family }]) },
-  });
+  const { signal, timeoutMs = FETCH_TIMEOUT_MS, maxBytes = MAX_IMAGE_BYTES, followRedirects = false } = options;
+  if (typeof imageUrl !== "string") return null;
 
   try {
-    // redirect:"manual" prevents a public URL redirecting to a private one (SSRF bypass).
-    const response = await fetch(imageUrl, { signal: fetchSignal, redirect: "manual", dispatcher });
-    if (!response.ok || !response.body) return null;
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const fetchSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    let url = new URL(imageUrl);
+    let response;
+    for (let hop = 0; ; hop++) {
+      if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password) return null;
+      const addresses = await withImageSignal(fetchSignal, () => resolvePinnedIps(url.hostname));
+      if (!addresses) return null;
+      response = await fetchPinned(url, addresses, fetchSignal);
+      if (response.ok) break;
+      void response.body?.cancel().catch(() => {});
+      const location = REDIRECT_STATUSES.has(response.status) && response.headers.get("location");
+      if (!followRedirects || !location || hop >= MAX_IMAGE_REDIRECTS) return null;
+      url = new URL(location, url);
+    }
+    if (!response.body) return null;
 
-    // Stream-read with a hard byte cap to avoid loading huge payloads into memory.
     const reader = response.body.getReader();
     const chunks = [];
     let total = 0;
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      total += value.length;
-      if (total > maxBytes) { try { await reader.cancel(); } catch { /* ignore */ } return null; }
+      total += value.byteLength;
+      if (total > maxBytes) {
+        void reader.cancel().catch(() => {});
+        return null;
+      }
       chunks.push(value);
     }
 
-    const buf = Buffer.concat(chunks.map((c) => Buffer.from(c)));
+    const buf = Buffer.concat(chunks, total);
     const mimeType = detectImageMime(buf);
-    if (!mimeType) return null; // not a recognized image — reject disguised payloads
-
-    return { url: `data:${mimeType};base64,${buf.toString("base64")}`, mimeType };
+    return mimeType ? { url: encodeDataUri(mimeType, buf.toString("base64")), mimeType } : null;
   } catch {
     return null;
-  } finally {
-    if (timeout) clearTimeout(timeout);
-    dispatcher.close().catch(() => {});
   }
 }

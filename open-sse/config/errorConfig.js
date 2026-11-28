@@ -28,6 +28,8 @@ export const DEFAULT_ERROR_MESSAGES = {
   504: "Gateway timeout"
 };
 
+export const QUOTA_ERROR_CODES = new Set(["usage_limit_reached", "rate_limit_exceeded", "rate_limit_error", "insufficient_quota"]);
+
 // Exponential backoff config for rate limits
 export const BACKOFF_CONFIG = {
   base: 2000,
@@ -52,13 +54,13 @@ const COOLDOWN = {
  * Checked top-to-bottom: text rules first (by order), then status rules.
  * Each rule: { text?, status?, cooldownMs?, backoff? }
  *   - text: substring match (case-insensitive) on error message
- *   - status: HTTP status code match
+ *   - status: HTTP status code match (also required when specified on a text rule)
  *   - cooldownMs: fixed cooldown duration
  *   - backoff: true = use exponential backoff (rate limit)
  */
 export const ERROR_RULES = [
   // --- Text-based rules (checked first, order = priority) ---
-  { provider: "codex", text: "model is not supported when using codex with a chatgpt account", cooldownMs: MAX_RATE_LIMIT_COOLDOWN_MS },
+  { provider: "codex", status: 400, text: "model is not supported when using codex with a chatgpt account", cooldownMs: MAX_RATE_LIMIT_COOLDOWN_MS },
   // Intl gateway blocks affect the account/IP, so let the connection back off.
   { provider: "codebuddy-intl", text: "request illegal", backoff: true },
   { provider: "codebuddy-intl", text: "conversation id missing", backoff: true },

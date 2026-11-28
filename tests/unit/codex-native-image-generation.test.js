@@ -39,7 +39,9 @@ describe("native Codex OAuth image generation", () => {
     }));
 
     expect(result.success).toBe(true);
-    expect(await result.response.json()).toEqual(image);
+    expect(await result.response.json()).toEqual({
+      ...image, usage: { prompt_tokens: 15, completion_tokens: 515, total_tokens: 530 },
+    });
     const [url, options] = fetchMock.mock.calls[0];
     expect(url).toBe("https://chatgpt.com/backend-api/codex/images/generations");
     expect(options.headers.authorization).toBe("Bearer test-oauth-token");
@@ -107,6 +109,31 @@ describe("native Codex OAuth image generation", () => {
     const result = await handleImageGenerationCore(request());
     expect(result.success).toBe(false);
     expect(await result.response.text()).toContain("Codex Images API returned invalid JSON.");
+  });
+
+  it("reports quota resets without publishing upstream metadata when there is no error message", async () => {
+    const now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const resets_at = now / 1000 + 73;
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({
+      error: { type: "usage_limit_reached", resets_at },
+      provider_context: "upstream-only marker",
+    }, { status: 429 })));
+    const { response } = await handleImageGenerationCore(request());
+    expect(response.status).toBe(429);
+    expect(response.headers.get("Retry-After")).toBe("73");
+    const output = await response.text();
+    expect(output).not.toContain("upstream-only marker");
+    expect(JSON.parse(output).error).toMatchObject({
+      message: "[429]: Rate limit exceeded", type: "usage_limit_reached", code: "usage_limit_reached", resets_at,
+    });
+  });
+
+  it("does not expose a non-JSON quota response body", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("upstream-only marker", { status: 429 })));
+    const { response } = await handleImageGenerationCore(request());
+    expect(response.status).toBe(429);
+    expect((await response.json()).error.message).toBe("[429]: Rate limit exceeded");
   });
 });
 
@@ -196,7 +223,8 @@ describe("legacy Codex image Responses compatibility", () => {
       onRequestSuccess,
     }));
     const output = await result.response.text();
-    expect(output).toContain(sse("error", { message: error.message, code: error.code, type: error.type, param: error.param }));
+    const frame = output.split("\n\n").find((block) => block.startsWith("event: error\n"));
+    expect(JSON.parse(frame.split("\ndata: ")[1])).toEqual(error);
     expect(output).not.toContain("paid ChatGPT plan required");
     expect(onRequestSuccess).not.toHaveBeenCalled();
     expect(cancelled).toBe(true);
@@ -211,17 +239,17 @@ describe("legacy Codex image Responses compatibility", () => {
     expect((await result.response.json()).data).toEqual(image.data);
   });
 
-  const hostRejected = () => Response.json({
+  const hostRejected = (code = "model_not_found") => Response.json({
     detail: "The 'gpt-6-sol' model is not supported when using Codex with a ChatGPT account.",
-    error: { type: "invalid_request_error", code: "model_not_found" },
+    error: { type: "invalid_request_error", code },
   }, { status: 400 });
   const imageStream = () => new Response(
     sse("response.output_item.done", { item: { type: "image_generation_call", result: "aW1hZ2U=" } }),
     { headers: { "content-type": "text/event-stream" } },
   );
 
-  it("retries once on the fallback host model when the account rejects gpt-6-sol", async () => {
-    const fetchMock = vi.fn().mockResolvedValueOnce(hostRejected()).mockResolvedValueOnce(imageStream());
+  it.each(["model_not_found", "invalid_request_error"])("retries once on the fallback host when gpt-6-sol is rejected with %s", async (code) => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(hostRejected(code)).mockResolvedValueOnce(imageStream());
     vi.stubGlobal("fetch", fetchMock);
     const result = await handleImageGenerationCore(request({ body: { prompt: "cat", size: "1024x1024" } }));
     expect(result.success).toBe(true);

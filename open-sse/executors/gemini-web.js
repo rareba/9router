@@ -11,7 +11,9 @@
 // sends as single SSE chunk. Gemini's StreamGenerate endpoint returns complete
 // responses, not chunked streams.
 
+import { setTimeout as sleep } from "node:timers/promises";
 import { BaseExecutor } from "./base.js";
+import { openBrowserResource, runWithBrowserAbort } from "../utils/browserAbort.js";
 import { SSE_DONE, SSE_HEADERS_NO_BUFFER } from "../utils/sseConstants.js";
 import { isMissingBrowserExecutable, resolveSystemChromeExecutable, launchChromiumWithFallback } from "./browserExecutableCheck.js";
 import { loadRuntimeDep } from "../services/lazyRuntime.js";
@@ -257,7 +259,7 @@ function watchGeminiQuota(page) {
  *
  * @returns {Promise<null | string>} null when the composer is usable, else a message
  */
-async function geminiAppBlocker(page, readQuota = () => null) {
+async function geminiAppBlocker(page, readQuota = () => null, signal) {
   const composer = await page.locator(".ql-editor, [contenteditable='true']").count();
   if (composer > 0) return null;
   const quota = readQuota();
@@ -276,7 +278,7 @@ async function geminiAppBlocker(page, readQuota = () => null) {
     for (let i = 0; i < 12; i++) {
       const late = readQuota();
       if (late) return late;
-      await page.waitForTimeout(400);
+      await sleep(400, undefined, { signal });
     }
     return "Gemini did not open a chat session — open dashboard/providers/gemini-web, click Login via Browser and sign in to Google again (the account may also need Gemini Apps Activity enabled)";
   }
@@ -299,16 +301,18 @@ async function openGeminiApp(page) {
  * Wait for the composer, polling so a refused session is reported by cause
  * instead of as a bare selector timeout.
  */
-async function waitForGeminiComposer(page, readQuota = () => null, timeout = 10000) {
+async function waitForGeminiComposer(page, readQuota = () => null, signal) {
+  const timeout = 10000;
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
+    signal?.throwIfAborted();
     const composer = await page.locator(".ql-editor, [contenteditable='true']").count();
     if (composer > 0) {
       return page.waitForSelector(".ql-editor, [contenteditable='true']", { timeout: 5000 });
     }
-    const blocker = await geminiAppBlocker(page, readQuota);
+    const blocker = await geminiAppBlocker(page, readQuota, signal);
     if (blocker) throw new Error(blocker);
-    await page.waitForTimeout(400);
+    await sleep(400, undefined, { signal });
   }
   const quota = readQuota();
   if (quota) throw new Error(quota);
@@ -757,34 +761,27 @@ export class GeminiWebExecutor extends BaseExecutor {
     const cookie = resolveGeminiWebCookie(credentials);
     if (!cookie) throw new Error("Missing Gemini cookies");
 
+    const { acquireGeminiBrowser, releaseGeminiBrowser } = await import("./gemini-web/browserLease.js");
     const results = [];
     for (let i = 0; i < Math.max(1, n); i++) {
-      let browser = null;
-      let context = null;
+      const browser = await acquireGeminiBrowser(launchGeminiChromium, signal);
       try {
-        const { acquireGeminiBrowser } = await import("./gemini-web/browserLease.js");
-        browser = await acquireGeminiBrowser(launchGeminiChromium);
-        context = await browser.newContext({ userAgent: GEMINI_USER_AGENT });
-        await context.addCookies(toPlaywrightCookies(cookie, ".google.com"));
-        const page = await context.newPage();
-        const readQuota = await openGeminiApp(page);
-        const inputEl = await waitForGeminiComposer(page, readQuota);
-        await inputEl.click();
-        await page.keyboard.insertText(buildImagePrompt(prompt, size));
-        await page.waitForTimeout(300);
-        await page.keyboard.press("Enter");
-        const media = await waitForGeminiImage(page, { signal });
-        results.push(media);
+        const context = await openBrowserResource(signal, () => browser.newContext({ userAgent: GEMINI_USER_AGENT }));
+        results.push(await runWithBrowserAbort(signal, context, async () => {
+          await context.addCookies(toPlaywrightCookies(cookie, ".google.com"));
+          const page = await context.newPage();
+          signal?.throwIfAborted();
+          const readQuota = await openGeminiApp(page);
+          const inputEl = await waitForGeminiComposer(page, readQuota, signal);
+          await inputEl.click();
+          await page.keyboard.insertText(buildImagePrompt(prompt, size));
+          await sleep(300, undefined, { signal });
+          signal?.throwIfAborted();
+          await page.keyboard.press("Enter");
+          return waitForGeminiImage(page, { signal });
+        }));
       } finally {
-        try {
-          await context?.close();
-        } catch {
-          /* ignore close errors */
-        }
-        if (browser) {
-          const { releaseGeminiBrowser } = await import("./gemini-web/browserLease.js");
-          await releaseGeminiBrowser(browser);
-        }
+        await releaseGeminiBrowser(browser);
       }
     }
     return results;

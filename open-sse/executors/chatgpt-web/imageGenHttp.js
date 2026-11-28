@@ -5,6 +5,7 @@
 // fetches with the stored cookie jar.
 
 import { randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 import { SENTINEL_HEADERS, fetchSentinelHeaders } from "./sentinel.js";
 
 const MAX_SSE_BYTES = 16 * 1024 * 1024;
@@ -20,8 +21,6 @@ const CONTENT_POLICY_RE =
 const DEFAULT_TIMEZONE = "UTC";
 const DEFAULT_TZ_OFFSET_MIN = 0;
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
 class ChatGptWebImageError extends Error {
   constructor(message, status) {
     super(message);
@@ -31,14 +30,11 @@ class ChatGptWebImageError extends Error {
 }
 
 function fetchWithTimeout(url, options, timeoutMs, outerSignal) {
+  outerSignal?.throwIfAborted();
   const controller = new AbortController();
+  const signal = outerSignal ? AbortSignal.any([outerSignal, controller.signal]) : controller.signal;
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const onAbort = () => controller.abort();
-  outerSignal?.addEventListener("abort", onAbort, { once: true });
-  return fetch(url, { ...options, signal: controller.signal }).finally(() => {
-    clearTimeout(timer);
-    outerSignal?.removeEventListener("abort", onAbort);
-  });
+  return fetch(url, { ...options, signal }).finally(() => clearTimeout(timer));
 }
 
 /** Strip `; chunk` noise and keep the cookie pairs a request actually needs. */
@@ -178,6 +174,7 @@ async function runImageConversation(ctx, prompt, sizeHint, signal) {
     throw new ChatGptWebImageError(`ChatGPT conversation failed (HTTP ${conversation.status})`, conversation.status || 502);
   }
   const sseText = await readSse(conversation, MAX_SSE_BYTES, SSE_DEADLINE_MS);
+  signal?.throwIfAborted();
 
   const conversationId = (sseText.match(/"conversation_id"\s*:\s*"([0-9a-f-]{36})"/) || [])[1] || "";
   const fileIds = [];
@@ -193,15 +190,15 @@ async function pollConversationImages(ctx, conversationId, initial, { signal, lo
   const sedimentIds = [...initial.sedimentIds];
   const headers = { ...authHeaders(ctx), Accept: "application/json" };
 
-  await sleep(POLL_INITIAL_WAIT_MS);
+  await sleep(POLL_INITIAL_WAIT_MS, undefined, { signal });
   while (Date.now() - started <= POLL_TIMEOUT_MS) {
-    if (signal?.aborted) throw new Error("Request aborted");
+    signal?.throwIfAborted();
 
     const res = await fetchWithTimeout(`${ctx.baseUrl}/backend-api/conversation/${conversationId}`, { headers }, 30000, signal)
       .catch(() => null);
     if (!res?.ok) {
       log?.debug?.("CGPT-WEB-IMG", `conversation poll status ${res?.status ?? "network"}, retrying`);
-      await sleep(POLL_INTERVAL_MS);
+      await sleep(POLL_INTERVAL_MS, undefined, { signal });
       continue;
     }
     const declared = Number(res.headers.get("content-length") ?? "0");
@@ -209,6 +206,7 @@ async function pollConversationImages(ctx, conversationId, initial, { signal, lo
       throw new ChatGptWebImageError("ChatGPT conversation document is unexpectedly large", 502);
     }
     const text = await res.text().catch(() => "");
+    signal?.throwIfAborted();
     if (text.length > MAX_CONVERSATION_BYTES) {
       throw new ChatGptWebImageError("ChatGPT conversation document is unexpectedly large", 502);
     }
@@ -228,7 +226,7 @@ async function pollConversationImages(ctx, conversationId, initial, { signal, lo
         429
       );
     }
-    await sleep(POLL_INTERVAL_MS);
+    await sleep(POLL_INTERVAL_MS, undefined, { signal });
   }
   throw new ChatGptWebImageError("ChatGPT image generation timed out", 504);
 }
@@ -274,6 +272,7 @@ async function downloadGeneratedImage(ctx, conversationId, { fileIds, sedimentId
     if (media) return media;
   }
 
+  signal?.throwIfAborted();
   throw new ChatGptWebImageError("ChatGPT image generation produced no downloadable file", 502);
 }
 
@@ -301,7 +300,7 @@ export async function generateChatGptWebImageHttp({
   log,
 }) {
   if (!accessToken) throw new ChatGptWebImageError("ChatGPT session has no access token", 401);
-  if (signal?.aborted) throw new Error("Request aborted");
+  signal?.throwIfAborted();
 
   const sentinel = await fetchSentinelHeaders({ baseUrl, accessToken, userAgent, signal });
   const ctx = { baseUrl, accessToken, cookie, userAgent, sentinel };

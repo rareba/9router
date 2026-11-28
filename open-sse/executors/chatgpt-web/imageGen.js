@@ -6,6 +6,7 @@
 // polled until the image_gen tool record lands, and the generated file is
 // downloaded in-page as base64.
 
+import { setTimeout as sleep } from "node:timers/promises";
 import { ensureFirstPartyBridge, FIRST_PARTY_BRIDGE_KEY } from "./firstParty.js";
 
 const MAX_SSE_BYTES = 16 * 1024 * 1024;
@@ -15,8 +16,6 @@ const POLL_INTERVAL_MS = 5000;
 const POLL_TIMEOUT_MS = 240000;
 const CONTENT_POLICY_RE =
   /(content policy|violat(?:es|ed|ion)|can't create|cannot create|i can't generate|i cannot generate|not able to create|unable to create|safety)/i;
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 class ChatGptWebImageError extends Error {
   constructor(message, status) {
@@ -76,7 +75,9 @@ async function pageAccessToken(page) {
 /** Run the picture_v2 flow inside the page and return { conversationId, fileIds, sedimentIds }. */
 async function runImageConversation(page, prompt, { sizeHint, signal }) {
   const headers = await sentinelHeaders(page);
+  signal?.throwIfAborted();
   const accessToken = await pageAccessToken(page);
+  signal?.throwIfAborted();
 
   return page.evaluate(
     async ({ accessToken, headers, prompt, sizeHint, maxBytes }) => {
@@ -195,9 +196,9 @@ async function pollConversationImages(page, accessToken, conversationId, initial
   const fileIds = [...initial.fileIds];
   const sedimentIds = [...initial.sedimentIds];
 
-  await sleep(POLL_INITIAL_WAIT_MS);
+  await sleep(POLL_INITIAL_WAIT_MS, undefined, { signal });
   while (true) {
-    if (signal?.aborted) throw new Error("Request aborted");
+    signal?.throwIfAborted();
     if (Date.now() - started > POLL_TIMEOUT_MS) {
       throw new ChatGptWebImageError("ChatGPT image generation timed out", 504);
     }
@@ -297,7 +298,7 @@ async function pollConversationImages(page, accessToken, conversationId, initial
         );
       }
     }
-    await sleep(POLL_INTERVAL_MS);
+    await sleep(POLL_INTERVAL_MS, undefined, { signal });
   }
 }
 
@@ -386,16 +387,18 @@ async function downloadGeneratedImage(page, accessToken, conversationId, { fileI
  * Generate one image inside a logged-in ChatGPT page and return base64 bytes.
  */
 export async function generateChatGptWebImage(page, { prompt, sizeHint, signal, log }) {
-  await ensureFirstPartyBridge(page);
-  if (signal?.aborted) throw new Error("Request aborted");
+  await ensureFirstPartyBridge(page, signal);
+  signal?.throwIfAborted();
   const initial = await runImageConversation(page, prompt, { sizeHint, signal });
   if (!initial.conversationId && initial.fileIds.length === 0 && initial.sedimentIds.length === 0) {
     throw new ChatGptWebImageError("ChatGPT image conversation produced no conversation id", 502);
   }
+  signal?.throwIfAborted();
   const accessToken = await pageAccessToken(page);
   const ids =
     initial.fileIds.length > 0 || initial.sedimentIds.length > 0
       ? initial
       : await pollConversationImages(page, accessToken, initial.conversationId, initial, { signal, log });
+  signal?.throwIfAborted();
   return downloadGeneratedImage(page, accessToken, initial.conversationId, ids);
 }

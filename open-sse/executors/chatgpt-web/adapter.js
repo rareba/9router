@@ -10,6 +10,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 
 import { acquireBrowserContext, openPage } from "../../services/browserPool.js";
+import { openBrowserResource } from "../../utils/browserAbort.js";
 import {
   extractChatGptWebAttachmentSources,
   isChatGptWebAttachmentContentPart,
@@ -401,7 +402,7 @@ export function resolveChatGptWebChromeExecutable(explicit) {
   return candidates.find((candidate) => Boolean(candidate?.trim() && existsSync(candidate.trim())));
 }
 
-export async function createDefaultSession(input) {
+export async function createDefaultSession(input, { signal, privatePage = false } = {}) {
   const digest = createHash("sha256")
     .update(input.connectionId)
     .update("\0")
@@ -413,15 +414,17 @@ export async function createDefaultSession(input) {
     userAgent: input.userAgent,
     locale: input.locale,
     timezone: input.timezone,
-    warmupUrl: CHATGPT_WEB_PAGE_URL,
+    ...(privatePage ? {} : { warmupUrl: CHATGPT_WEB_PAGE_URL }),
     // Headless works for the picture_v2 pipeline (verified live); a headed
     // window buys nothing and needs an X server on Linux hosts.
     headless: true,
     executablePath: input.chromeExecutablePath,
-  });
-  const page =
-    pooled.warmupPage && !pooled.warmupPage.isClosed() ? pooled.warmupPage : await openPage(pooled);
-  if (pooled.warmupPage !== page) pooled.warmupPage = page;
+  }, signal);
+  // Chat reuses the warm page; an image request must only close its own page.
+  const page = !privatePage && pooled.warmupPage && !pooled.warmupPage.isClosed()
+    ? pooled.warmupPage
+    : await openBrowserResource(signal, () => openPage(pooled));
+  if (!privatePage) pooled.warmupPage = page;
   return new PlaywrightChatGptWebBrowserSession(page, {
     pageUrl: CHATGPT_WEB_PAGE_URL,
     selection: input.selection,

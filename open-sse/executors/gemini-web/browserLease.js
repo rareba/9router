@@ -2,6 +2,8 @@
 // not shared, so two accounts never type into the same page. The process
 // closes after it has been idle.
 
+import { openBrowserResource } from "../../utils/browserAbort.js";
+
 export const GEMINI_WEB_BROWSER_IDLE_MS = 60000;
 
 let slot = null;
@@ -19,7 +21,8 @@ function clearIdle() {
   idleTimer = null;
 }
 
-export async function acquireGeminiBrowser(launch) {
+export async function acquireGeminiBrowser(launch, signal) {
+  signal?.throwIfAborted();
   clearIdle();
   if (slot && slot.launch === launch && alive(slot.browser)) {
     inflight += 1;
@@ -30,7 +33,11 @@ export async function acquireGeminiBrowser(launch) {
     slot = null;
     await previous.close().catch(() => undefined);
   }
-  const browser = await launch({ headless: true });
+  const browser = await openBrowserResource(signal, () => launch({ headless: true }));
+  if (signal?.aborted) {
+    await browser.close().catch(() => undefined);
+    signal.throwIfAborted();
+  }
   slot = { launch, browser };
   inflight += 1;
   return browser;

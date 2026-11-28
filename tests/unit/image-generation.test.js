@@ -13,6 +13,13 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { handleImageGenerationCore } from "../../open-sse/handlers/imageGenerationCore.js";
 import { CODEX_CLI_VERSION } from "../../open-sse/config/appConstants.js";
 
+const fetchRemoteImage = vi.hoisted(() => vi.fn());
+vi.mock("undici", async (importOriginal) => ({ ...await importOriginal(), fetch: fetchRemoteImage }));
+vi.mock("node:dns/promises", async (importOriginal) => ({
+  ...await importOriginal(),
+  lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+}));
+
 const originalFetch = global.fetch;
 
 describe("handleImageGenerationCore", () => {
@@ -22,6 +29,8 @@ describe("handleImageGenerationCore", () => {
 
   afterEach(() => {
     global.fetch = originalFetch;
+    fetchRemoteImage.mockReset();
+    vi.unstubAllEnvs();
     vi.useRealTimers();
   });
 
@@ -554,21 +563,23 @@ describe("handleImageGenerationCore", () => {
   });
 
   it("resolves Cloudflare img2img and inpainting URL inputs before sending", async () => {
-    global.fetch
-      .mockResolvedValueOnce(new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { "Content-Type": "image/png" } }))
-      .mockResolvedValueOnce(new Response(new Uint8Array([4, 5, 6]), { status: 200, headers: { "Content-Type": "image/png" } }))
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({ result: { image: "base64inpaint" }, success: true }),
-          { status: 200, headers: { "Content-Type": "application/json" } }
-        )
-      );
+    const sourceUrl = "https://image.example/source.png";
+    const maskUrl = "https://image.example/mask.png";
+    const source = Buffer.from("89504e470d0a1a0a010203", "hex");
+    const mask = Buffer.from("89504e470d0a1a0a040506", "hex");
+    const images = new Map([[sourceUrl, source], [maskUrl, mask]]);
+    vi.stubEnv("NO_PROXY", "*");
+    fetchRemoteImage.mockImplementation(async (url) => {
+      const bytes = images.get(String(url));
+      return bytes ? new Response(bytes) : new Response(null, { status: 404 });
+    });
+    global.fetch.mockResolvedValueOnce(Response.json({ result: { image: "base64inpaint" }, success: true }));
 
     const result = await handleImageGenerationCore({
       body: {
         prompt: "Change to a lion",
-        image: "https://example.com/source.png",
-        mask_image: "https://example.com/mask.png",
+        image: sourceUrl,
+        mask_image: maskUrl,
         size: "512x512",
       },
       modelInfo: { provider: "cloudflare-ai", model: "@cf/runwayml/stable-diffusion-v1-5-inpainting" },
@@ -580,17 +591,17 @@ describe("handleImageGenerationCore", () => {
     });
 
     expect(result.success).toBe(true);
-    expect(global.fetch).toHaveBeenNthCalledWith(1, "https://example.com/source.png");
-    expect(global.fetch).toHaveBeenNthCalledWith(2, "https://example.com/mask.png");
-
-    const providerCall = global.fetch.mock.calls[2];
-    expect(providerCall[0]).toBe("https://api.cloudflare.com/client/v4/accounts/cf-account/ai/run/@cf/runwayml/stable-diffusion-v1-5-inpainting");
-    const requestBody = JSON.parse(providerCall[1].body);
-    expect(requestBody.image).toEqual([1, 2, 3]);
-    expect(requestBody.image_b64).toBe(Buffer.from([1, 2, 3]).toString("base64"));
-    expect(requestBody.mask).toEqual([4, 5, 6]);
-    expect(requestBody.mask_image).toEqual([4, 5, 6]);
-    expect(requestBody.mask_b64).toBe(Buffer.from([4, 5, 6]).toString("base64"));
+    expect(await result.response.json()).toMatchObject({ data: [{ b64_json: "base64inpaint" }] });
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    const [providerUrl, init] = global.fetch.mock.calls[0];
+    expect(providerUrl).toBe("https://api.cloudflare.com/client/v4/accounts/cf-account/ai/run/@cf/runwayml/stable-diffusion-v1-5-inpainting");
+    expect(JSON.parse(init.body)).toMatchObject({
+      image: [...source],
+      image_b64: source.toString("base64"),
+      mask: [...mask],
+      mask_image: [...mask],
+      mask_b64: mask.toString("base64"),
+    });
   });
 
   it("handles provider error responses", async () => {

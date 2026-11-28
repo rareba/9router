@@ -26,7 +26,7 @@ function resetHealthStateOnActivation(existing, patch) {
   };
 
   for (const key of Object.keys(existing || {})) {
-    if (key.startsWith(MODEL_LOCK_PREFIX)) normalized[key] = null;
+    if (key.startsWith(MODEL_LOCK_PREFIX) || key.startsWith(`error_${MODEL_LOCK_PREFIX}`)) normalized[key] = null;
   }
 
   return normalized;

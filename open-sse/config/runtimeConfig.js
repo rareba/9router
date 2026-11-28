@@ -63,6 +63,10 @@ export const EMPTY_PEEK_DEADLINE_MS = envMs("EMPTY_PEEK_DEADLINE_MS", 45 * 1000)
 // Fetch connect timeout: abort if upstream doesn't return response headers within this duration
 export const FETCH_CONNECT_TIMEOUT_MS = envMs("FETCH_CONNECT_TIMEOUT_MS", 60 * 1000);
 
+// Entire Codex image operation, not a fresh timeout per account or stream chunk.
+export const CODEX_IMAGE_TIMEOUT_MS = Math.min(envMs("CODEX_IMAGE_TIMEOUT_MS", 360 * 1000), 2_147_483_647);
+export const MAX_CODEX_IMAGE_PREVIEW_BYTES = 4 * 1024 * 1024;
+
 // Keep-alive socket TTL. Cap it below upstream/edge idle windows (Cloudflare, AWS Global
 // Accelerator / NVIDIA NIM) that drop idle sockets without a TCP RST. keepAliveMaxTimeout is
 // clamped to the same value so an upstream `Keep-Alive` header cannot extend it to 600s.

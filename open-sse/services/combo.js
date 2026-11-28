@@ -2,6 +2,7 @@
  * Shared combo (model combo) handling with fallback support
  */
 
+import { setTimeout as delay } from "node:timers/promises";
 import { checkFallbackError, formatRetryAfter } from "./accountFallback.js";
 import { unavailableResponse } from "../utils/error.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
@@ -344,6 +345,9 @@ export function isZeroContentResponse(data) {
  * @param {string} [options.comboStrategy] - Strategy: "fallback", "round-robin", or "smart"
  * @param {number|string} [options.comboStickyLimit=1] - Requests per combo model before switching
  * @param {boolean} [options.autoSwitch=true] - Capability auto-switching
+ * @param {AbortSignal} [options.signal] - Propagate cancellation from a member instead of falling back
+ * @param {boolean} [options.imageResponse=false] - Use image responses without chat content checks
+ * @param {Function} [options.waitForCooldown] - Wait on a member cooldown; may return a deadline failure
  * @param {string|null} [options.sessionId=null] - Client session identifier for prompt cache retention
  * @param {string} [options.smartPolicy="smart"] - Policy: "smart" (adaptive ≥80%), "strict" (lock 1st model), "per-turn", or "custom"
  * @param {boolean} [options.sessionSticky=true] - Keep chosen model across session requests to retain prompt cache
@@ -365,6 +369,9 @@ export async function handleComboChat({
   sessionSticky = true,
   confidenceThreshold = 0.8,
   resolveSmartChoice = null,
+  signal,
+  imageResponse = false,
+  waitForCooldown,
 }) {
   let rotatedModels = models;
   let activeStickyModel = null;
@@ -467,13 +474,19 @@ export async function handleComboChat({
   let earliestRetryAfter = null;
   let lastStatus = null;
   let requestScopedResult = null;
+  let missingCredentialsMessage = null;
+  let firstFailure = null;
+  let earliestImageRetry = null;
 
   for (let i = 0; i < rotatedModels.length; i++) {
+    signal?.throwIfAborted();
     const modelStr = rotatedModels[i];
     log.info("COMBO", `Trying model ${i + 1}/${rotatedModels.length}: ${modelStr}`);
 
     try {
       const result = await handleSingleModel(body, modelStr);
+      signal?.throwIfAborted();
+      if (imageResponse && result.ok) return result;
       
       // Success (2xx). A 2xx is necessary but NOT sufficient: Gemini aborts (e.g.
       // MALFORMED_FUNCTION_CALL) still return 200 and stream empty content, which would
@@ -555,11 +568,14 @@ export async function handleComboChat({
       }
 
       // Extract error info from response
+      const receivedAt = imageResponse ? Date.now() : 0;
       let errorText = result.statusText || "";
+      let errorCode;
       let retryAfter = null;
       try {
         const errorBody = await result.clone().json();
         errorText = errorBody?.error?.message || errorBody?.error || errorBody?.message || errorText;
+        errorCode = errorBody?.error?.code;
         retryAfter = errorBody?.retryAfter || null;
       } catch {
         // Ignore JSON parse errors
@@ -575,9 +591,14 @@ export async function handleComboChat({
         try { errorText = JSON.stringify(errorText); } catch { errorText = String(errorText); }
       }
 
+      if (imageResponse && result.status === 400 && errorCode === "no_provider_credentials") {
+        missingCredentialsMessage ??= errorText;
+        continue;
+      }
+
       // Check if should fallback to next model
       const { provider } = parseModel(modelStr);
-      const { shouldFallback, cooldownMs, requestScoped } = checkFallbackError(result.status, errorText, 0, provider);
+      const { shouldFallback, cooldownMs: classifiedCooldownMs, requestScoped } = checkFallbackError(result.status, errorText, 0, provider);
 
       if (!shouldFallback && !requestScoped) {
         log.warn("COMBO", `Model ${modelStr} failed (no fallback)`, { status: result.status });
@@ -599,13 +620,32 @@ export async function handleComboChat({
         continue;
       }
 
+      if (imageResponse) firstFailure ||= result;
+      let cooldownFailure;
+      const retry = imageResponse ? result.headers.get("Retry-After") : null;
+      const relative = /^\d+$/.test(retry ?? "");
+      // Image lock messages are sanitized; the header carries the actual cooldown.
+      const cooldownMs = relative ? Number(retry) * 1000 : classifiedCooldownMs;
+
       // For transient errors (503/502/504), wait for cooldown before falling through
       // so a briefly-overloaded provider gets a chance to recover rather than being
       // skipped immediately (fixes: combo falls through on transient 503)
       if (cooldownMs && cooldownMs > 0 && cooldownMs <= 5000 &&
           (result.status === 503 || result.status === 502 || result.status === 504)) {
         log.info("COMBO", `Model ${modelStr} transient ${result.status}, waiting ${cooldownMs}ms before next`);
-        await new Promise(r => setTimeout(r, cooldownMs));
+        if (waitForCooldown) {
+          cooldownFailure = await waitForCooldown(cooldownMs);
+        } else {
+          await delay(cooldownMs, undefined, { signal });
+        }
+      }
+
+      if (imageResponse && !cooldownFailure) {
+        // Retry-After describes router availability; the upstream reset may be later.
+        const at = relative ? receivedAt + Number(retry) * 1000 : Date.parse(retry);
+        if (Number.isFinite(at) && (!earliestImageRetry || at < earliestImageRetry.at)) {
+          earliestImageRetry = { at, result, relative };
+        }
       }
 
       // Fallback to next model
@@ -613,6 +653,7 @@ export async function handleComboChat({
       if (!lastStatus) lastStatus = result.status;
       log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
     } catch (error) {
+      if (signal?.aborted && (error === signal.reason || error?.cause === signal.reason)) throw signal.reason;
       // Catch unexpected exceptions to ensure fallback continues
       if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
         clearStickyComboSession(comboName, sessionId);
@@ -628,10 +669,19 @@ export async function handleComboChat({
   // synthesized one reaches the client as a 200 carrying an error object, which
   // reads as an empty success, and it buries the member that named the real cause.
   // This is also what the caller saw before combos advanced on these errors.
+  signal?.throwIfAborted();
   if (requestScopedResult) {
     log.warn("COMBO", `No model served the request; returning the first request-scoped failure (${requestScopedResult.status})`);
     return requestScopedResult;
   }
+  if (earliestImageRetry) {
+    const { at, result, relative } = earliestImageRetry;
+    if (!relative) return result;
+    const response = new Response(result.body, result);
+    response.headers.set("Retry-After", String(Math.max(0, Math.ceil((at - Date.now()) / 1000))));
+    return response;
+  }
+  if (firstFailure) return firstFailure;
 
   // All models failed
   // Use 503 (Service Unavailable) rather than 406 (Not Acceptable) — 406 implies
@@ -639,7 +689,7 @@ export async function handleComboChat({
   // or have no active credentials. 503 is more accurate and retryable by clients.
   const allDisabled = lastError && lastError.toLowerCase().includes("no credentials");
   const status = allDisabled ? 503 : (lastStatus || 503);
-  const msg = lastError || "All combo models unavailable";
+  const msg = lastError || missingCredentialsMessage || "All combo models unavailable";
 
   if (earliestRetryAfter) {
     const retryHuman = formatRetryAfter(earliestRetryAfter);

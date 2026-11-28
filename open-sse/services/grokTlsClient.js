@@ -3,12 +3,14 @@
 // Grok sits behind Cloudflare Enterprise, which rejects Node's native TLS
 // fingerprint even with valid sso+sso-rw+cf_clearance cookies. wreq-js sends
 // a Chrome-like handshake instead (browser profile chrome_146). The session's
-import { loadRuntimeDep } from "./lazyRuntime.js";
 // User-Agent must match the browser that earned the cf_clearance cookie —
 // callers send GROK_TLS_USER_AGENT with the pasted cookie header.
 //
 // wreq-js is an optional dependency: when it is not installed, requests fail
 // fast with GrokTlsUnavailableError so callers can surface an actionable 503.
+
+import { loadRuntimeDep } from "./lazyRuntime.js";
+import { withImageSignal } from "../utils/withImageSignal.js";
 
 const GROK_TLS_BROWSER = "chrome_146";
 const GROK_TLS_OS = "macos";
@@ -55,8 +57,9 @@ export function isCloudflareChallenge(text) {
 export async function grokTlsFetch(url, { method = "GET", headers = {}, body, timeoutMs = 120000, signal } = {}) {
   let session;
   try {
-    session = await loadSession();
+    session = await withImageSignal(signal, loadSession);
   } catch (error) {
+    signal?.throwIfAborted();
     throw new GrokTlsUnavailableError(
       `wreq-js unavailable (${error instanceof Error ? error.message : "unknown"}) — install the optional wreq-js dependency to use Grok Web`
     );
@@ -71,10 +74,11 @@ export async function grokTlsFetch(url, { method = "GET", headers = {}, body, ti
   if (body !== undefined) options.body = body;
   if (signal) options.signal = signal;
 
+  signal?.throwIfAborted();
   const res = await session.fetch(url, options);
-  // Buffer as ArrayBuffer, never text(): asset downloads are binary JPEGs and
-  // UTF-8 decoding would mangle every non-ASCII byte into U+FFFD.
-  const buffer = await res.arrayBuffer();
+  // wreq's bulk body read cannot cancel an in-flight native read. Use its stream.
+  const buffer = await new Response(res.body).arrayBuffer();
+  signal?.throwIfAborted();
   const responseHeaders = {};
   try {
     if (res.headers && typeof res.headers.forEach === "function") {

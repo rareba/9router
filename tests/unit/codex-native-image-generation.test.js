@@ -39,7 +39,9 @@ describe("native Codex OAuth image generation", () => {
     }));
 
     expect(result.success).toBe(true);
-    expect(await result.response.json()).toEqual(image);
+    expect(await result.response.json()).toEqual({
+      ...image, usage: { prompt_tokens: 15, completion_tokens: 515, total_tokens: 530 },
+    });
     const [url, options] = fetchMock.mock.calls[0];
     expect(url).toBe("https://chatgpt.com/backend-api/codex/images/generations");
     expect(options.headers.authorization).toBe("Bearer test-oauth-token");
@@ -196,7 +198,8 @@ describe("legacy Codex image Responses compatibility", () => {
       onRequestSuccess,
     }));
     const output = await result.response.text();
-    expect(output).toContain(sse("error", { message: error.message, code: error.code, type: error.type, param: error.param }));
+    const frame = output.split("\n\n").find((block) => block.startsWith("event: error\n"));
+    expect(JSON.parse(frame.split("\ndata: ")[1])).toEqual(error);
     expect(output).not.toContain("paid ChatGPT plan required");
     expect(onRequestSuccess).not.toHaveBeenCalled();
     expect(cancelled).toBe(true);

@@ -138,15 +138,17 @@ export function getModelLockKey(model) {
   return model ? `${MODEL_LOCK_PREFIX}${model}` : MODEL_LOCK_ALL;
 }
 
-/**
- * Check if a model lock on a connection is still active.
- * Reads flat field `modelLock_${model}` (or `modelLock___all` when model=null).
- */
-export function isModelLockActive(connection, model) {
+/** Return the active lock whose expiry actually unblocks this model. */
+export function getActiveModelLockKey(connection, model, now = Date.now()) {
   const key = getModelLockKey(model);
-  const expiry = connection[key] || connection[MODEL_LOCK_ALL];
-  if (!expiry) return false;
-  return new Date(expiry).getTime() > Date.now();
+  const modelUntil = Date.parse(connection[key]) || 0;
+  const accountUntil = Date.parse(connection[MODEL_LOCK_ALL]) || 0;
+  if (accountUntil > now && accountUntil > modelUntil) return MODEL_LOCK_ALL;
+  return modelUntil > now ? key : null;
+}
+
+export function isModelLockActive(connection, model) {
+  return getActiveModelLockKey(connection, model) !== null;
 }
 
 /**

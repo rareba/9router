@@ -1,4 +1,7 @@
 // Shared helpers for image provider adapters
+import { fetchImageAsBase64 } from "../../translator/concerns/image.js";
+
+export { withImageSignal } from "../../utils/withImageSignal.js";
 
 export const POLL_INTERVAL_MS = 1500;
 export const POLL_TIMEOUT_MS = 120000;
@@ -18,12 +21,11 @@ export function sizeToAspectRatio(size) {
   return map[size] || "1:1";
 }
 
-// Fetch URL → base64 (for providers returning image URLs)
-export async function urlToBase64(url) {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Failed to fetch image: ${res.status}`);
-  const buf = await res.arrayBuffer();
-  return Buffer.from(buf).toString("base64");
+export async function urlToBase64(url, signal) {
+  const image = await fetchImageAsBase64(url, { signal, followRedirects: true });
+  signal?.throwIfAborted();
+  if (!image) throw new Error("Failed to fetch a public image");
+  return image.url.slice(image.url.indexOf(",") + 1);
 }
 
 export function nowSec() {

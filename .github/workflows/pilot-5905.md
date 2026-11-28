@@ -31,7 +31,7 @@ safe-outputs:
     allowed-paths: ["pilot-output/**"]
 checkout:
   - repository: rareba/9router
-    ref: codex/5905-aocr-repair
+    ref: codex/5905-verification-repair
     path: upstream
     fetch-depth: 0
 ---
@@ -78,3 +78,7 @@ AOCR gave a partial review. Investigate every finding against the code. Fix vali
 
 The prior repair was interrupted after editing. Its current branch is the starting point.
 The focused command `cd tests && ./node_modules/.bin/vitest run unit/codex-native-image-generation.test.js unit/codex-image-api.test.js` reported 54 passing tests and one failure. The failing test is `cancelled waiter does not retry or discard shared OAuth rotation` at tests/unit/codex-image-api.test.js:351. The survivor returned 502 instead of 200. Reproduce, diagnose the root cause, and fix either implementation or fixture based on evidence. Install required dependencies in the disposable checkout if absent. Review every AOCR finding listed above. Include the new tests and all changes in a complete patch against base 5ae63d22847e07042e235b40e1d926b65e509013, not just the changes made in this run.
+
+## Latest verification result
+
+The recovered patch was tested outside the sandbox with trusted dependency installations. The focused command `cd tests && ./node_modules/.bin/vitest run unit/codex-native-image-generation.test.js unit/codex-image-api.test.js unit/codex-image-usage-persistence.test.js unit/codex-reset-credits.test.js unit/combo-request-scoped-fallback.test.js unit/image-generation.test.js unit/codex-refresh-token.test.js` reported 94 passing and five failing. Four OAuth failures also reproduce on unchanged base. One new failure is in `image-generation.test.js`, the Cloudflare URL fetch expected one argument but received an extra undefined argument. Fix that regression while preserving cancellation behavior. Do not weaken assertions. Produce the complete patch against base 5ae63d22847e07042e235b40e1d926b65e509013 and verification evidence.

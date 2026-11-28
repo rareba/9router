@@ -42,10 +42,13 @@ Repair the existing draft branch for issue decolua/9router#5905 in the upstream 
 ## Required skills and evidence
 
 Before editing, read and apply the installed ultracave and ponytail skills in ultra mode.
-Before submitting the patch, read and apply prove-it-works and test-behavior.
-Run the relevant focused tests and exercise the changed behavior. Record exact commands,
-results, and any unverified acceptance criteria in a verification.txt artifact alongside
-the patch. Do not report success when a required check failed or could not run.
+Before submitting the patch, read and apply principle-prove-it-works and
+principle-test-behavior-not-implementation. These four skills are mandatory for every
+run. In verification.txt, name each skill and give concrete evidence of how you applied
+it. For verification, include the actual artifact and user-observable behavior checked,
+the exact commands, their results, and any unverified acceptance criteria. Do not report
+success when a required check failed or could not run. A skill self-report is not a
+substitute for independent test results or AOCR review.
 
 ## Independent review feedback
 

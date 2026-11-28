@@ -32,7 +32,7 @@ safe-outputs:
     allowed-paths: ["pilot-output/**"]
 checkout:
   - repository: rareba/9router
-    ref: codex/5905-cancel-recovery
+    ref: codex/5905-browser-cancellation
     path: upstream
     fetch-depth: 0
 post-steps:
@@ -59,11 +59,11 @@ post-steps:
       retention-days: 3
 ---
 
-# Repair stalled browser cancellation for issue 5905
+# Repair image-fetch compatibility for issue 5905
 
 Work in `upstream` on decolua/9router#5905 using the checked-out candidate. Preserve the complete candidate. Do not create a pull request. Read and apply `ultracave` and `ponytail` ultra, `principle-prove-it-works`, and `principle-test-behavior-not-implementation`.
 
-Fix only the confirmed cancellation regression in `open-sse/utils/browserAbort.js`: `runWithBrowserAbort` waits for `run()` and `close()` even after the signal aborts, so a stalled Playwright call or cleanup can prevent the request from returning. Trace callers and preserve successful behavior, ownership and cleanup. Add behavioral tests that deliberately stall `run()` and `close()`, verify prompt rejection on abort, and verify cleanup continues safely. Avoid unrelated changes. Do not claim the rest of the review or issue is complete.
+Investigate and repair the AOCR-reported image-fetch compatibility regressions in `fetchPinned`: supported SOCKS proxy settings currently fail, and forcing the X25519 curve can reject otherwise valid HTTPS origins. Preserve public-address validation, DNS pinning, TLS hostname verification, redirect checks, deadlines, and fail-closed proxy behavior; never fall back to direct access. Add behavior tests using local fixtures only, including proxy routing and rejected destinations. Also fix the test-isolation gap in `image-fetch-hardening.test.js`: IP-literal requests must never reach a non-loopback destination. Focus on these findings, trace callers, and do not claim the rest of the review or issue is complete.
 
 Install root and tests dependencies at the start using npm with `--ignore-scripts --no-package-lock`, retaining sandbox proxy environment and TLS verification. Tests must use isolated DATA_DIR and local-only transports; no real provider calls or credentials. Run relevant behavior tests plus existing image transport suites. Write commands, results, unresolved cases and applied skills to `pilot-output/verification.txt`; export the full diff against base `5ae63d22847e07042e235b40e1d926b65e509013`, including new files, and upload `pilot-output/` with `upload_artifact`.
 

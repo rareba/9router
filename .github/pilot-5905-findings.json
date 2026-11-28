@@ -1,0 +1,136 @@
+{
+  "review_session": "738b91da-9709-4f72-bbb9-d0ccde404c0b",
+  "coverage_warning": true,
+  "findings": [
+    {
+      "path": "open-sse/utils/error.js",
+      "severity": "low",
+      "content": "Only the header is aged. The account-exhaustion body still says `reset after 1m 30s` when the slow-member test returns `Retry-After: 50`. For structured errors, omit the relative countdown from `error.message`; keep it in the header."
+    },
+    {
+      "path": "src/sse/services/auth.js",
+      "severity": "low",
+      "content": "Per-lock records survive account activation. The DB reset clears `modelLock_*` but leaves `error_modelLock_*`. Later requests for other models skip these records because the lock value is already null. This leaves obsolete upstream error data in storage and provider connection responses. Clear both fields together on every lock reset, including activation."
+    },
+    {
+      "path": "open-sse/services/combo.js",
+      "severity": "medium",
+      "content": "A Codex deadline during cooldown is discarded if an earlier member already set `firstFailure`. An earlier `Retry-After` candidate can also hide it. Keep the 504 separately and return it ahead of retryable failures if no later member succeeds. Extend the cooldown test to cover an earlier failed member."
+    },
+    {
+      "path": "open-sse/services/combo.js",
+      "severity": "medium",
+      "content": "An exhausted image combo now returns a retryable 429 over a request-scoped 400, regardless of member order. This breaks the existing mixed-failure contract: clients get retry instructions instead of the validation error. Check `requestScopedResult` first. Cover both orders."
+    },
+    {
+      "path": "open-sse/utils/error.js",
+      "severity": "medium",
+      "content": "For a Codex quota error with a valid reset but no `error.message`, the executor uses the entire upstream body as `parsed.message`. This publishes top-level provider metadata that the previous path kept out of the response. Use the default 429 message when quota parsing falls back to the raw body; preserve reset fields."
+    },
+    {
+      "path": "src/sse/handlers/imageGeneration.js",
+      "severity": "medium",
+      "content": "Non-Codex disconnects stop the outer wait, not the generation. `signal` is undefined downstream, so requests can still POST, poll, rotate accounts, or write account state after the client leaves. Pass the client signal through both credential paths and adapter polling; test an in-flight non-Codex abort."
+    },
+    {
+      "path": "open-sse/handlers/imageGenerationCore.js",
+      "severity": "medium",
+      "content": "A Codex `usage_limit_reached` event inside HTTP 200 loses its reset and becomes a generic 502. Buffered requests take the wrong cooldown; live SSE does not record quota exhaustion at all. Share quota classification with the HTTP 429 path, preserving the reset and recording it even after SSE commits."
+    },
+    {
+      "path": "open-sse/handlers/imageProviders/codex.js",
+      "severity": "medium",
+      "content": "A hosted Codex HTTP 400 with the known unsupported-host message and a generic code such as `invalid_request_error` no longer retries `gpt-5.6-terra`. The prior message match handled this; the current result can instead trigger a 30-minute model lock. Keep the message fallback for generic validation codes on HTTP 400, without overriding quota codes."
+    },
+    {
+      "path": "open-sse/handlers/imageGenerationCore.js",
+      "severity": "medium",
+      "content": "If the fallback-host fetch fails at transport level, this returns the first host's unsupported-model error. The handler then skips account fallback, even when another account could generate the image. Return the transport failure as 502 instead."
+    },
+    {
+      "path": "open-sse/handlers/imageProviders/codex.js",
+      "severity": "medium",
+      "content": "Reconciliation updates images in place without reordering them. If index 1 finishes before index 0, JSON and SSE return reversed results, and binary serves index 1. Prefer terminal snapshot order; otherwise sort by known output index. Test reversed completion with distinct images."
+    },
+    {
+      "path": "open-sse/handlers/imageProviders/codex.js",
+      "severity": "medium",
+      "content": "Deferred combo SSE retains every base64 preview, then `join` and `Response` allocate another full copy. A deadline limits time, not bytes; concurrent image requests can exhaust memory. Cap retained preview bytes and drop excess frames while still parsing the final result."
+    },
+    {
+      "path": "src/sse/handlers/imageGeneration.js",
+      "severity": "medium",
+      "content": "Quota resets over 30 minutes are reported as 30 minutes on account exhaustion: `markAccountUnavailable` caps the lock, then stores that expiry as `resets_at`. Clients retry before the upstream reset and combos can rank the wrong quota failure. Keep the upstream reset separate from the local cooldown; test a reset beyond the cap."
+    },
+    {
+      "path": "src/sse/handlers/imageGeneration.js",
+      "severity": "medium",
+      "content": "Deferred Codex combo SSE now sends request-scoped failures such as `invalid_request_error` / `invalid_value` through account handling as 502. One malformed image request can rotate and cool down every healthy account. Classify these as request errors before marking accounts unavailable; still let the combo try its next model."
+    },
+    {
+      "path": "open-sse/handlers/imageGenerationCore.js",
+      "severity": "medium",
+      "content": "The unsupported-model bypass ignores HTTP status. A 429 with legacy unsupported-model wording but no structured code gets `model_not_supported` synthesized, then skips quota locking and account rotation. Restrict text inference to HTTP 400/model errors; add a 429 regression without a machine code."
+    },
+    {
+      "path": "src/sse/services/auth.js",
+      "severity": "medium",
+      "content": "Select the lock that actually blocks the account. An expired model lock can hide an active account-wide lock during selection. If both are active, using the shorter model lock reports a retry before the account can serve requests. Use the later active expiry for both selection and retry metadata; test both overlaps."
+    },
+    {
+      "path": "src/sse/services/auth.js",
+      "severity": "medium",
+      "content": "Retry reporting counts locked Codex Free accounts before the image handler can reject them. A Free account with an earlier cooldown can supply the retry time for a paid account that stays locked longer. Apply the adapter\u2019s entitlement check to retry candidates. Keep accounts excluded after a failed attempt: they can serve the next request once their lock expires."
+    },
+    {
+      "path": "src/sse/services/auth.js",
+      "severity": "medium",
+      "content": "Missing per-lock metadata falls back to another model\u2019s error. An existing 429 lock with no saved details can return 401 after a different model fails auth on the same account. For image requests, return a generic retryable error when lock metadata is missing; don\u2019t borrow the connection-wide message or status."
+    },
+    {
+      "path": "src/sse/services/auth.js",
+      "severity": "medium",
+      "content": "The new per-lock record replays raw upstream text to later callers. Field allowlisting does not sanitize `message`, and truncation does not redact credentials or request data. Persist a router-owned message or redact upstream text before saving it in either error field."
+    },
+    {
+      "path": "src/sse/services/auth.js",
+      "severity": "medium",
+      "content": "`resets_at` becomes the router\u2019s capped cooldown, not the provider\u2019s reset. For a Codex quota that resets in five hours, the response claims it resets in 30 minutes. Preserve the provider timestamp in `resets_at`, keep `Retry-After` tied to the local lock, and rank combo retries by the local expiry. Test a reset beyond the cap."
+    },
+    {
+      "path": "open-sse/services/combo.js",
+      "severity": "medium",
+      "content": "An image combo with no credentials now returns the first member\u2019s 400 instead of the existing retryable 503. The same 400 masks a later gateway failure. Exclude the local missing-credentials response from `firstFailure` so the combo keeps its existing 503 path when no member has credentials."
+    },
+    {
+      "path": "open-sse/utils/error.js",
+      "severity": "medium",
+      "content": "Codex accepts fractional seconds for quota resets, but a value such as `resets_in_seconds: 90.1234` produces fractional epoch milliseconds and gets discarded here. The account then uses generic backoff, potentially retrying after 2 seconds instead of 91. Round up to milliseconds before checking the safe-integer bound. Cover the fractional reset in the quota test."
+    },
+    {
+      "path": "src/sse/services/auth.js",
+      "severity": "medium",
+      "content": "Use structured quota codes when choosing cooldowns. A Codex image 429 with `code: \"rate_limit_exceeded\"`, no reset timestamp, and the full unsupported-model message still hits the text rule first. That locks the account for 30 minutes instead of using 429 backoff. Classify recognized quota codes before text rules. Assert the persisted expiry; successful account rotation alone misses this."
+    },
+    {
+      "path": "src/sse/handlers/imageGeneration.js",
+      "severity": "medium",
+      "content": "`model_not_found` can mean the selected account lacks access, not that the model is globally invalid. This exits before trying another account, regressing requests where the first Codex account rejects the model but a second supports it. Keep account fallback for entitlement failures without swapping an explicitly requested host."
+    },
+    {
+      "path": "open-sse/handlers/imageGenerationCore.js",
+      "severity": "medium",
+      "content": "Host fallback only handles HTTP errors. A hosted request rejected as unsupported in `response.failed` over HTTP 200 skips the alternate host even in buffered JSON and combo SSE, where nothing has been committed. Apply the same bounded host retry to structured stream failures before committing."
+    },
+    {
+      "path": "open-sse/handlers/imageProviders/codex.js",
+      "severity": "medium",
+      "content": "Mixed identifier coverage duplicates images: an item-done frame with only an ID cannot match its ID-less terminal snapshot by index, because the earlier record has no index and the positional fallback requires both identifiers to be absent. Prefer the terminal snapshot when it contains the full output. Test an ID-only item frame followed by an ID-less snapshot."
+    },
+    {
+      "path": "open-sse/handlers/imageProviders/_base.js",
+      "severity": "medium",
+      "content": "URL-backed binary responses download provider-supplied URLs with redirects enabled and no byte limit. A deadline does not bound memory use or restrict destinations. Use a bounded image downloader that enforces public destinations and validates redirects on the actual transport."
+    }
+  ]
+}

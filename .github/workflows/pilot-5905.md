@@ -33,7 +33,7 @@ checkout:
   - repository: rareba/9router
     ref: codex/5905-aocr-repair
     path: upstream
-    fetch-depth: 1
+    fetch-depth: 0
 ---
 # Fix 9router issue 5905
 
@@ -73,3 +73,8 @@ AOCR gave a partial review. Investigate every finding against the code. Fix vali
 20. src/sse/handlers/imageGeneration.js (medium): A slow non-Codex member can consume the Codex budget before Codex starts. Conversely, a Codex timeout aborts the whole combo, skipping later non-Codex members. Start the shared timer at the first Codex attempt; distinguish Codex budget exhaustion from a client disconnect.
 21. src/sse/handlers/imageGeneration.js (medium): This combines the last failed account’s `resets_at` with the pool’s earliest `Retry-After`. With 30s and 90s resets, clients see a 30s header and a 90s body reset. Later requests also lose the quota fields because `lastFailure` is request-local. Build both fields from the same persisted pool decision.
 22. src/sse/handlers/imageGeneration.js (medium): `ERROR_TYPES` labels every 404 `model_not_found`. A generic 404 from one account now stops account failover without evidence of an unsupported model. Use the adapter’s upstream classification, not the public status default.
+
+## Repair verification failure
+
+The prior repair was interrupted after editing. Its current branch is the starting point.
+The focused command `cd tests && ./node_modules/.bin/vitest run unit/codex-native-image-generation.test.js unit/codex-image-api.test.js` reported 54 passing tests and one failure. The failing test is `cancelled waiter does not retry or discard shared OAuth rotation` at tests/unit/codex-image-api.test.js:351. The survivor returned 502 instead of 200. Reproduce, diagnose the root cause, and fix either implementation or fixture based on evidence. Install required dependencies in the disposable checkout if absent. Review every AOCR finding listed above. Include the new tests and all changes in a complete patch against base 5ae63d22847e07042e235b40e1d926b65e509013, not just the changes made in this run.

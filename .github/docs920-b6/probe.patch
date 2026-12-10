@@ -1,0 +1,8 @@
+diff --git a/docs/azure-factory-b6-probe.md b/docs/azure-factory-b6-probe.md
+new file mode 100644
+--- /dev/null
++++ b/docs/azure-factory-b6-probe.md
+@@ -0,0 +1,3 @@
++# Azure factory publisher probe
++
++Synthetic documentation patch for the Azure pilot's draft pull request recovery check.

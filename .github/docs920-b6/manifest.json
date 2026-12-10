@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "repo": "rareba/9router",
+  "repo_id": 1418489205,
+  "issue": 7,
+  "base_ref": "master",
+  "base_sha": "c04a1e551bd2f01cd2d077ab95f5372ac03f5c2e",
+  "patch_sha256": "45ce7249368e6f8bbd7dfba15f8b5b7931ceb9698627ba383f74f0be47631279"
+}

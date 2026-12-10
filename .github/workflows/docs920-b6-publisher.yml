@@ -1,0 +1,49 @@
+name: Azure pilot B6 draft recovery
+on:
+  push:
+    branches:
+      - codex/docs920-b6-publisher
+permissions: {}
+concurrency:
+  group: docs920-b6-publisher
+  cancel-in-progress: false
+jobs:
+  create:
+    if: github.repository == 'rareba/9router' && github.actor == 'rareba' && github.ref == 'refs/heads/codex/docs920-b6-publisher'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Create draft and force publisher process exit
+        shell: bash
+        env:
+          B6_JOB_TOKEN: ${{ github.token }}
+        run: |
+          status=0
+          python3 .github/docs920-b6/publisher.py .github/docs920-b6/manifest.json .github/docs920-b6/probe.patch --allow-path docs/azure-factory-b6-probe.md --crash-after-create || status=$?
+          echo "B6_FIRST_PUBLISHER_EXIT=$status"
+          test "$status" -eq 86
+
+  replay:
+    needs: create
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Recover exactly one existing draft from a new job
+        shell: bash
+        env:
+          B6_JOB_TOKEN: ${{ github.token }}
+        run: |
+          result=$(python3 .github/docs920-b6/publisher.py .github/docs920-b6/manifest.json .github/docs920-b6/probe.patch --allow-path docs/azure-factory-b6-probe.md)
+          echo "$result" | jq -ec 'select(.recovered == true and .draft == true and (.url | startswith("https://github.com/rareba/9router/pull/")))'

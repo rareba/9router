@@ -1,0 +1,25 @@
+name: Azure factory issue draft
+on:
+  push:
+    branches:
+      - 'codex/factory-publish-1-*'
+permissions: {}
+concurrency:
+  group: azure-factory-issue-1-draft
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'rareba/9router' && github.actor == 'rareba'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Publish the exact Azure-reviewed commit as one draft
+        env:
+          PILOT_JOB_TOKEN: ${{ github.token }}
+        run: python3 .github/auto1/publish.py

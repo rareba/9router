@@ -1,0 +1,51 @@
+{
+  "base": "c04a1e551bd2f01cd2d077ab95f5372ac03f5c2e",
+  "candidate": {
+    "base": "c04a1e551bd2f01cd2d077ab95f5372ac03f5c2e",
+    "caseCount": 11,
+    "head": "54f91d67fce094988f7724254a1fc0db36996067",
+    "model": "pilot-build-mini",
+    "patchSha256": "3550d823f5fcf2c351d88ca13acbbdc86feab7db50f905e1d951c137df696e7a",
+    "path": "tests/unit/claude-signature.test.js",
+    "recoveredModelArtifact": true
+  },
+  "commitBase64": "dHJlZSA0MjU5NzRlOGY5MjBmODFlMWI2MDRiMzlkNDBiMTYxZjM4NDc5MjhjCnBhcmVudCBjMDRhMWU1NTFiZDJmMDFjZDJkMDc3YWI5NWY1MzcyYWMwM2Y1YzJlCmF1dGhvciA5cm91dGVyIEF6dXJlIEZhY3RvcnkgUGlsb3QgPDlyb3V0ZXItYXp1cmUtZmFjdG9yeUB1c2Vycy5ub3JlcGx5LmdpdGh1Yi5jb20+IDE3OTY5ODI2MzcgKzAwMDAKY29tbWl0dGVyIDlyb3V0ZXIgQXp1cmUgRmFjdG9yeSBQaWxvdCA8OXJvdXRlci1henVyZS1mYWN0b3J5QHVzZXJzLm5vcmVwbHkuZ2l0aHViLmNvbT4gMTc5Njk4MjYzNyArMDAwMAoKQWRkIENsYXVkZSBzaWduYXR1cmUgZWRnZS1jYXNlIHVuaXQgdGVzdHMK",
+  "issue": 1,
+  "patchBase64": "ZGlmZiAtLWdpdCBhL3Rlc3RzL3VuaXQvY2xhdWRlLXNpZ25hdHVyZS50ZXN0LmpzIGIvdGVzdHMvdW5pdC9jbGF1ZGUtc2lnbmF0dXJlLnRlc3QuanMKbmV3IGZpbGUgbW9kZSAxMDA2NDQKaW5kZXggMDAwMDAwMC4uOWNjMTQyMQotLS0gL2Rldi9udWxsCisrKyBiL3Rlc3RzL3VuaXQvY2xhdWRlLXNpZ25hdHVyZS50ZXN0LmpzCkBAIC0wLDAgKzEsMzAgQEAKK2ltcG9ydCB7IGRlc2NyaWJlLCBleHBlY3QsIGl0IH0gZnJvbSAidml0ZXN0IjsKK2ltcG9ydCB7IGhhc0NsYXVkZVNpZ25hdHVyZVByZWZpeCwgaXNWYWxpZENsYXVkZVNpZ25hdHVyZSB9IGZyb20gIi4uLy4uL29wZW4tc3NlL3V0aWxzL2NsYXVkZVNpZ25hdHVyZS5qcyI7CisKK2Rlc2NyaWJlKCJoYXNDbGF1ZGVTaWduYXR1cmVQcmVmaXgiLCAoKSA9PiB7CisgIGl0LmVhY2goWworICAgIFsicHJlZml4X2VtcHR5IiwgIiIsIGZhbHNlXSwKKyAgICBbInByZWZpeF93aGl0ZXNwYWNlIiwgIiAgICIsIGZhbHNlXSwKKyAgICBbInByZWZpeF9lIiwgIkVhYmMiLCB0cnVlXSwKKyAgICBbInByZWZpeF9yIiwgIlJ4eXoiLCB0cnVlXSwKKyAgICBbInByZWZpeF9jYWNoZSIsICJhYmMjRXp6eiIsIHRydWVdLAorICBdKSgiJXMiLCAoX2Nhc2UsIGlucHV0LCBleHBlY3RlZCkgPT4geworICAgIGV4cGVjdChoYXNDbGF1ZGVTaWduYXR1cmVQcmVmaXgoaW5wdXQpKS50b0JlKGV4cGVjdGVkKTsKKyAgfSk7Cit9KTsKKworZGVzY3JpYmUoImlzVmFsaWRDbGF1ZGVTaWduYXR1cmUiLCAoKSA9PiB7CisgIGl0LmVhY2goWworICAgIFsidmFsaWRfZW1wdHkiLCAiIiwgZmFsc2VdLAorICAgIFsidmFsaWRfYmFkX3ByZWZpeCIsICJYYWJjZCIsIGZhbHNlXSwKKyAgICBbInZhbGlkX2UiLCAiRWc9PSIsIHRydWVdLAorICAgIFsidmFsaWRfciIsICJSV2M5UFE9PSIsIHRydWVdLAorICAgIFsidmFsaWRfcl93cm9uZ19tYXJrZXIiLCAiUlhjOVBRPT0iLCBmYWxzZV0sCisgIF0pKCIlcyIsIChfY2FzZSwgaW5wdXQsIGV4cGVjdGVkKSA9PiB7CisgICAgZXhwZWN0KGlzVmFsaWRDbGF1ZGVTaWduYXR1cmUoaW5wdXQpKS50b0JlKGV4cGVjdGVkKTsKKyAgfSk7CisKKyAgaXQoInJlamVjdHMgc2lnbmF0dXJlcyBhYm92ZSAzMiBNaUIiLCAoKSA9PiB7CisgICAgZXhwZWN0KGlzVmFsaWRDbGF1ZGVTaWduYXR1cmUoIkUiLnJlcGVhdCgzMiAqIDEwMjQgKiAxMDI0ICsgMSkpKS50b0JlKGZhbHNlKTsKKyAgfSk7Cit9KTsK",
+  "repo": "rareba/9router",
+  "repoId": 1418489205,
+  "review": {
+    "base": "c04a1e551bd2f01cd2d077ab95f5372ac03f5c2e",
+    "head": "54f91d67fce094988f7724254a1fc0db36996067",
+    "independentTargetedExit": 0,
+    "method": "isolated deterministic reviewer, exact issue coverage and candidate integrity",
+    "patchSha256": "3550d823f5fcf2c351d88ca13acbbdc86feab7db50f905e1d951c137df696e7a",
+    "reviewedCases": 11,
+    "verdict": "approve-draft"
+  },
+  "tests": {
+    "base": {
+      "bytes": "35f5304d75ed200e3f2aff72bb0f23a1ff2467413cbd849e3420ed857ee65eac",
+      "exit": 1,
+      "failed": 241,
+      "passed": 3495
+    },
+    "head": {
+      "bytes": "b6179008000abbb022034d83a10a1e5e4405077cee0f0a510bfb91ead0d0f4c9",
+      "exit": 1,
+      "failed": 241,
+      "passed": 3506
+    },
+    "newCollectionFailures": 0,
+    "newFailures": 0,
+    "scope": "draft only",
+    "targetedExit": 0
+  },
+  "workflow": {
+    "id": "r9-auto-draft/1/01a2647d-4b60-779a-94e4-78fdf6e2e231",
+    "intakeId": "r9-intake-v1/1418489205/1",
+    "intakeRun": "01a2647d-4b60-779a-94e4-78fdf6e2e231",
+    "mode": "github-label-reconciliation",
+    "runId": "01a26487-3840-7614-a99b-1e8c4d610cd8"
+  }
+}

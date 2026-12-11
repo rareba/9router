@@ -1,0 +1,65 @@
+{
+  "base": "c04a1e551bd2f01cd2d077ab95f5372ac03f5c2e",
+  "candidate": {
+    "base": "c04a1e551bd2f01cd2d077ab95f5372ac03f5c2e",
+    "caseCount": 9,
+    "head": "fc2b5bb922c464bcfc8c3bb37274d95c712a239b",
+    "model": "pilot-build-mini",
+    "patchSha256": "63233979241f301567c43a198602c8ef12522d00b37ad0ca907dc35a353fb8c0",
+    "path": "tests/unit/connection-status.test.js",
+    "usage": {
+      "completion_tokens": 623,
+      "completion_tokens_details": {
+        "accepted_prediction_tokens": 0,
+        "audio_tokens": 0,
+        "reasoning_tokens": 320,
+        "rejected_prediction_tokens": 0
+      },
+      "prompt_tokens": 696,
+      "prompt_tokens_details": {
+        "audio_tokens": 0,
+        "cached_tokens": 0
+      },
+      "total_tokens": 1319
+    }
+  },
+  "commitBase64": "dHJlZSBlY2Q3OTQwOTQxNDcyMzI4NDI0OGMyN2NiZTJlOTEzZjQzOTU1ZGEwCnBhcmVudCBjMDRhMWU1NTFiZDJmMDFjZDJkMDc3YWI5NWY1MzcyYWMwM2Y1YzJlCmF1dGhvciA5cm91dGVyIEF6dXJlIEZhY3RvcnkgUGlsb3QgPDlyb3V0ZXItYXp1cmUtZmFjdG9yeUB1c2Vycy5ub3JlcGx5LmdpdGh1Yi5jb20+IDE3OTY5ODQ3OTEgKzAwMDAKY29tbWl0dGVyIDlyb3V0ZXIgQXp1cmUgRmFjdG9yeSBQaWxvdCA8OXJvdXRlci1henVyZS1mYWN0b3J5QHVzZXJzLm5vcmVwbHkuZ2l0aHViLmNvbT4gMTc5Njk4NDc5MSArMDAwMAoKQWRkIHByb3ZpZGVyIGNvbm5lY3Rpb24gc3RhdHVzIHVuaXQgY292ZXJhZ2UK",
+  "issue": 10,
+  "patchBase64": "ZGlmZiAtLWdpdCBhL3Rlc3RzL3VuaXQvY29ubmVjdGlvbi1zdGF0dXMudGVzdC5qcyBiL3Rlc3RzL3VuaXQvY29ubmVjdGlvbi1zdGF0dXMudGVzdC5qcwpuZXcgZmlsZSBtb2RlIDEwMDY0NAppbmRleCAwMDAwMDAwLi5lMDc2NTNhCi0tLSAvZGV2L251bGwKKysrIGIvdGVzdHMvdW5pdC9jb25uZWN0aW9uLXN0YXR1cy50ZXN0LmpzCkBAIC0wLDAgKzEsMjUgQEAKK2ltcG9ydCB7IGRlc2NyaWJlLCBleHBlY3QsIGl0IH0gZnJvbSAidml0ZXN0IjsKK2ltcG9ydCB7IGdldERlYWN0aXZhdGVkUHJvdmlkZXJJZHMsIGdldFN0YXR1c1ZhcmlhbnQgfSBmcm9tICIuLi8uLi9zcmMvc2hhcmVkL3V0aWxzL2Nvbm5lY3Rpb25TdGF0dXMuanMiOworCitkZXNjcmliZSgiZ2V0U3RhdHVzVmFyaWFudCIsICgpID0+IHsKKyAgaXQuZWFjaChbCisgICAgWyJ2YXJpYW50X2FjdGl2ZSIsIFt0cnVlLCAiYWN0aXZlIl0sICJzdWNjZXNzIl0sCisgICAgWyJ2YXJpYW50X3N1Y2Nlc3MiLCBbdHJ1ZSwgInN1Y2Nlc3MiXSwgInN1Y2Nlc3MiXSwKKyAgICBbInZhcmlhbnRfZXJyb3IiLCBbdHJ1ZSwgImV4cGlyZWQiXSwgImVycm9yIl0sCisgICAgWyJ2YXJpYW50X2luYWN0aXZlIiwgW2ZhbHNlLCAic3VjY2VzcyJdLCAiZGVmYXVsdCJdLAorICAgIFsidmFyaWFudF91bmtub3duIiwgW3RydWUsICJwZW5kaW5nIl0sICJkZWZhdWx0Il0sCisgIF0pKCIlcyIsIChfY2FzZSwgaW5wdXQsIGV4cGVjdGVkKSA9PiB7CisgICAgZXhwZWN0KGdldFN0YXR1c1ZhcmlhbnQoLi4uaW5wdXQpKS50b0JlKGV4cGVjdGVkKTsKKyAgfSk7Cit9KTsKKworZGVzY3JpYmUoImdldERlYWN0aXZhdGVkUHJvdmlkZXJJZHMiLCAoKSA9PiB7CisgIGl0LmVhY2goWworICAgIFsicHJvdmlkZXJzX2FsbF9kaXNhYmxlZCIsIFt7InByb3ZpZGVyIjogImZpeHR1cmUtcHJvdmlkZXIiLCAiaXNBY3RpdmUiOiBmYWxzZX0sIHsicHJvdmlkZXIiOiAiZml4dHVyZS1wcm92aWRlciIsICJpc0FjdGl2ZSI6IGZhbHNlfV0sIFsiZml4dHVyZS1wcm92aWRlciJdXSwKKyAgICBbInByb3ZpZGVyc19taXhlZCIsIFt7InByb3ZpZGVyIjogImZpeHR1cmUtcHJvdmlkZXIiLCAiaXNBY3RpdmUiOiBmYWxzZX0sIHsicHJvdmlkZXIiOiAiZml4dHVyZS1wcm92aWRlciIsICJpc0FjdGl2ZSI6IHRydWV9XSwgW11dLAorICAgIFsicHJvdmlkZXJzX21pc3NpbmdfZmxhZyIsIFt7InByb3ZpZGVyIjogImZpeHR1cmUtcHJvdmlkZXIiLCAiaXNBY3RpdmUiOiBmYWxzZX0sIHsicHJvdmlkZXIiOiAiZml4dHVyZS1wcm92aWRlciJ9XSwgW11dLAorICAgIFsicHJvdmlkZXJzX2VtcHR5IiwgW10sIFtdXSwKKyAgXSkoIiVzIiwgKF9jYXNlLCBpbnB1dCwgZXhwZWN0ZWQpID0+IHsKKyAgICBleHBlY3QoWy4uLmdldERlYWN0aXZhdGVkUHJvdmlkZXJJZHMoaW5wdXQpXS5zb3J0KCkpLnRvRXF1YWwoZXhwZWN0ZWQpOworICB9KTsKK30pOwo=",
+  "repo": "rareba/9router",
+  "repoId": 1418489205,
+  "review": {
+    "base": "c04a1e551bd2f01cd2d077ab95f5372ac03f5c2e",
+    "head": "fc2b5bb922c464bcfc8c3bb37274d95c712a239b",
+    "independentTargetedExit": 0,
+    "method": "separate networkless reviewer, exact candidate integrity and status coverage",
+    "patchSha256": "63233979241f301567c43a198602c8ef12522d00b37ad0ca907dc35a353fb8c0",
+    "reviewedCases": 9,
+    "verdict": "approve-draft"
+  },
+  "tests": {
+    "base": {
+      "bytes": "62548ea0c8c6c59a49212c4d2965b1c4d0d50e1ee70ecf5bd47ec3ba8431db00",
+      "exit": 1,
+      "failed": 241,
+      "passed": 3495
+    },
+    "head": {
+      "bytes": "c7cf811ae2543e2d32aeb1e6ebfbdc411d6f99134d12d25f94324bc422a913a5",
+      "exit": 1,
+      "failed": 241,
+      "passed": 3504
+    },
+    "newCollectionFailures": 0,
+    "newFailures": 0,
+    "scope": "draft only",
+    "targetedExit": 0
+  },
+  "workflow": {
+    "id": "r9-auto-draft/10/01a264a3-c4ad-7805-ab02-f0460c70989e",
+    "intakeId": "r9-intake-v1/1418489205/10",
+    "intakeRun": "01a264a3-c4ad-7805-ab02-f0460c70989e",
+    "mode": "github-label-reconciliation",
+    "runId": "01a264a3-c85b-72bc-9ee7-91addf6b6323"
+  }
+}

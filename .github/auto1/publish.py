@@ -110,7 +110,7 @@ def main():
         require(git("rev-parse", "FETCH_HEAD").decode().strip() == BASE, "unexpected base checkout")
         git("read-tree", BASE)
         git("apply", "--cached", "--whitespace=error", "-", data=patch)
-        require(git("diff", "--cached", "--name-status").decode().strip() == "A\t" + PATH,
+        require(git("diff", "--cached", "--name-status", "--no-renames", BASE).decode().strip() == "A\t" + PATH,
                 "patch includes changes outside the test-only assignment")
         tree = git("write-tree").decode().strip()
         headers = commit.decode().split("\n\n", 1)[0].splitlines()
